@@ -616,8 +616,9 @@ public:
 				return false;
 			log(p);
 
-			// if we drifted too far outside of the code, break
-			if (line.isValid() && line.signedDistance(p) < -5 && (!line.evaluate() || line.signedDistance(p) < -5))
+			// if we drifted too far outside of the code, break (scale tolerance for wrinkled/curved symbols)
+			const double maxOutDrift = std::max(5.0, maxStepSize * 0.45);
+			if (line.isValid() && line.signedDistance(p) < -maxOutDrift && (!line.evaluate() || line.signedDistance(p) < -maxOutDrift))
 				return false;
 
 			// if we are drifting towards the inside of the code, pull the current position back out onto the line
@@ -990,6 +991,10 @@ static DetectorResults Scan(EdgeTracer& startTracer, std::array<DMRegressionLine
 			*i = std::isnormal(d) ? narrow_cast<int>(std::lround(d)) : 0;
 			*f = std::isnormal(d) ? std::abs(d - *i) : INFINITY;
 		};
+		// Preserve raw traced boundary points before modules() strips curved points via evaluate(1.2, true)
+		auto rawLineTPts = lineT.points();
+		auto rawLineRPts = lineR.points();
+
 		splitDouble(lineT.modules(tl, tr), &dimT, &fracT);
 		splitDouble(lineR.modules(br, tr), &dimR, &fracR);
 
@@ -1109,6 +1114,82 @@ static DetectorResults Scan(EdgeTracer& startTracer, std::array<DMRegressionLine
 		if (!tLUT.empty() || !rLUT.empty())
 			if (auto res = SampleGridCorrected(*startTracer.img, dimT, dimR, mod2Pix, tLUT, rLUT); res.isValid())
 				co_yield std::move(res);
+
+		// Wrinkled/warped DataMatrix fallback: Coons patch interpolation from the 4 traced curved borders (zero cost on clean codes!)
+		{
+			auto buildBoundaryCurve = [](const std::vector<PointF>& pts, PointF start, PointF end, PointF inwardUnit, int numSamples,
+										 double inwardShift) {
+				std::vector<PointF> curve(numSamples);
+				const auto edgeVec = end - start;
+				const double edgeLen = std::max(1.0, length(edgeVec));
+				const auto uDir = edgeVec / edgeLen;
+
+				// Project traced points onto edge parameter t in [0, 1] and perpendicular offset d
+				std::vector<std::pair<double, double>> td;
+				td.reserve(pts.size());
+				for (const auto& p : pts) {
+					auto rel = p - start;
+					double t = dot(rel, uDir) / edgeLen;
+					if (t >= -0.05 && t <= 1.05)
+						td.emplace_back(t, dot(rel, inwardUnit));
+				}
+				for (int i = 0; i < numSamples; ++i) {
+					double t = (i + 0.5) / numSamples;
+					// Local weighted average of perpendicular boundary deviation near parameter t
+					double sumD = 0, sumW = 0;
+					constexpr double bw = 0.14;
+					for (const auto& [pt, pd] : td) {
+						double dt = std::abs(pt - t);
+						if (dt < bw) {
+							double wt = 1.0 - dt / bw;
+							sumD += wt * pd;
+							sumW += wt;
+						}
+					}
+					double perpOffset = (sumW > 0.0) ? (sumD / sumW) : 0.0;
+					curve[i] = start + t * edgeVec + (perpOffset + inwardShift) * inwardUnit;
+				}
+				return curve;
+			};
+
+			const PointF cTL = sourcePoints[0], cTR = sourcePoints[1], cBR = sourcePoints[2], cBL = sourcePoints[3];
+			auto inwardFrom = [](PointF a, PointF b, PointF insideRef) {
+				PointF d = normalized(b - a);
+				PointF n{-d.y, d.x};
+				if (dot(n, insideRef - a) < 0)
+					n = -n;
+				return n;
+			};
+			PointF centerRef = 0.25 * (cTL + cTR + cBR + cBL);
+			auto curveT = buildBoundaryCurve(rawLineTPts, cTL, cTR, inwardFrom(cTL, cTR, centerRef), dimT, 0.3);
+			auto curveB = buildBoundaryCurve(lineB.points(), cBL, cBR, inwardFrom(cBL, cBR, centerRef), dimT, 0.5);
+			auto curveL = buildBoundaryCurve(lineL.points(), cTL, cBL, inwardFrom(cTL, cBL, centerRef), dimR, 0.5);
+			auto curveR = buildBoundaryCurve(rawLineRPts, cTR, cBR, inwardFrom(cTR, cBR, centerRef), dimR, 0.3);
+
+			BitMatrix bits(dimT, dimR);
+			bool ok = true;
+			for (int y = 0; y < dimR && ok; ++y) {
+				const double v = (y + 0.5) / dimR;
+				for (int x = 0; x < dimT; ++x) {
+					const double u = (x + 0.5) / dimT;
+					// Coons patch blends top/bottom and left/right curved boundaries cleanly
+					PointF bilinear = (1 - u) * (1 - v) * cTL + u * (1 - v) * cTR + (1 - u) * v * cBL + u * v * cBR;
+					PointF p = (1 - v) * curveT[x] + v * curveB[x] + (1 - u) * curveL[y] + u * curveR[y] - bilinear;
+					if (!startTracer.img->isIn(p)) {
+						ok = false;
+						break;
+					}
+					if (startTracer.img->get(p))
+						bits.set(x, y);
+				}
+			}
+			if (ok) {
+				auto projectCorner = [&](PointI p) { return PointI(mod2Pix(PointF(p)) + PointF(0.5, 0.5)); };
+				co_yield DetectorResult{std::move(bits),
+										{projectCorner({0, 0}), projectCorner({dimT, 0}), projectCorner({dimT, dimR}),
+										 projectCorner({0, dimR})}};
+			}
+		}
 	}
 }
 

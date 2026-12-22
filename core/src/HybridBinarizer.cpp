@@ -197,7 +197,7 @@ static Matrix<T_t> BlockThresholds(const ImageView iv)
 
 	Matrix<T_t> thresholds(subWidth, subHeight);
 
-#if defined(__AVX__) || defined(__ARM_NEON)
+#if defined(__AVX__) || defined(__ARM_NEON) || defined(__wasm_simd128__)
 	std::vector<uint8_t> mins(iv.width()), maxs(iv.width()); // min/max per column within the current row of blocks
 
 	for (int y = 0; y < subHeight; y++) {
@@ -325,7 +325,7 @@ static std::shared_ptr<BitMatrix> ThresholdImage(const ImageView iv, const Matri
 	Matrix<uint8_t> out(iv.width(), iv.height());
 #endif
 
-#if defined(__AVX__) || defined(__ARM_NEON)
+#if defined(__AVX__) || defined(__ARM_NEON) || defined(__wasm_simd128__)
 	// Apply the block-wise thresholds to the image to generate the binary matrix. Apply to image row by row for maximum
 	// vectorization efficiency.
 	std::vector<T_t> rowThresholds(iv.width());

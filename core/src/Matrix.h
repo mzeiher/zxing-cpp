@@ -64,13 +64,13 @@ public:
 	value_t& operator()(int x, int y)
 	{
 		assert(x >= 0 && x < _width && y >= 0 && y < _height);
-		return _data.at(y * _width + x);
+		return _data[y * _width + x];
 	}
 
 	const T& operator()(int x, int y) const
 	{
 		assert(x >= 0 && x < _width && y >= 0 && y < _height);
-		return _data.at(y * _width + x);
+		return _data[y * _width + x];
 	}
 
 	value_t& operator()(PointI p) {

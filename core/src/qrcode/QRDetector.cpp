@@ -50,7 +50,7 @@ PatternView FindPattern(const PatternView& view)
 	});
 }
 
-std::vector<ConcentricPattern> FindFinderPatterns(const BitMatrix& image, bool tryHarder)
+std::vector<ConcentricPattern> FindFinderPatterns(const BitMatrix& image, bool tryHarder, int maxError)
 {
 	constexpr int MIN_SKIP         = 3;           // 1 pixel/module times 3 modules/center
 	constexpr int MAX_MODULES_FAST = 20 * 4 + 17; // support up to version 20 for mobile clients
@@ -80,7 +80,7 @@ std::vector<ConcentricPattern> FindFinderPatterns(const BitMatrix& image, bool t
 				log(p);
 				N++;
 				auto width = 2 * next.sum(); // the factor 2 allows for a maximum aspect ratio of 4:1 due to perspective distortion
-				auto pattern = LocateConcentricPattern<E2E>(image, PATTERN, p, width);
+				auto pattern = LocateConcentricPattern<E2E>(image, PATTERN, p, width, maxError);
 				if (pattern && !Contains(res, *pattern)) {
 					log(*pattern, LOG_B, 2);
 					assert(image.get(pattern->x, pattern->y));
@@ -407,11 +407,7 @@ static std::optional<PointF> LocateAlignmentPattern(const BitMatrix& image, doub
 	log_l("LocateAlignmentPattern: local modSize = %.3f @ (%d, %d)", moduleSize, PointI(estimate).x * 5 + 2, PointI(estimate).y * 5 + 2);
 
 	for (auto d : {PointF{0, 0}, {0, -1}, {0, 1}, {-1, 0}, {1, 0}, {-1, -1}, {1, -1}, {1, 1}, {-1, 1},
-#if 1
-				   }) {
-#else
 				   {0, -2}, {0, 2}, {-2, 0}, {2, 0}, {-1, -2}, {1, -2}, {-1, 2}, {1, 2}, {-2, -1}, {-2, 1}, {2, -1}, {2, 1}}) {
-#endif
 		auto p = estimate + moduleSize * 2.8 * d;
 		if (!image.isIn(p))
 			continue;
@@ -614,8 +610,61 @@ DetectorResults SampleQR(const BitMatrix& image, const FinderPatternSet& fp)
 		co_yield SampleGrid(image, dimension, dimension, mod2Pix, std::move(apP), apM, apM);
 #endif
 	}
-	else
+	else {
 		co_yield SampleGrid(image, dimension, dimension, mod2Pix);
+
+		// Wrinkled/warped V1-V6 fallback: refine a local mesh via LocalGrid (zero cost if first SampleGrid already decoded!)
+		if (dimension >= 21 && moduleSize >= 2.5) {
+			std::vector<int> apM;
+			if (dimension <= 25)
+				apM = {3, dimension / 2, dimension - 4};
+			else
+				apM = {3, dimension / 3, (2 * dimension) / 3, dimension - 4};
+
+			const int K = Size(apM);
+			auto apP = Matrix<std::optional<PointF>>(K, K);
+			apP.set(0, 0, fp.tl);
+			apP.set(K - 1, 0, fp.tr);
+			apP.set(0, K - 1, fp.bl);
+			if (brFound && brOffset == PointF{3, 3})
+				apP.set(K - 1, K - 1, br + (mod2Pix(centered(PointI(dimension - 4, dimension - 4))) - mod2Pix(centered(PointI(dimension - 7, dimension - 7)))));
+
+			auto grid = LocalGrid(image, mod2Pix, {dimension, dimension});
+			auto offsets = std::array<PointI, 4>{PointI{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+			for (int gy = 0; gy < K; ++gy) {
+				for (int gx = 0; gx < K; ++gx) {
+					if (apP(gx, gy))
+						continue;
+					PointI modPt{apM[gx], apM[gy]};
+					PointF expected = mod2Pix(centered(modPt));
+					PointF shiftSum{};
+					int shiftCnt = 0;
+					if (gx > 0 && apP(gx - 1, gy)) {
+						shiftSum += *apP(gx - 1, gy) - mod2Pix(centered(PointI{apM[gx - 1], apM[gy]}));
+						++shiftCnt;
+					}
+					if (gy > 0 && apP(gx, gy - 1)) {
+						shiftSum += *apP(gx, gy - 1) - mod2Pix(centered(PointI{apM[gx], apM[gy - 1]}));
+						++shiftCnt;
+					}
+					PointF seeded = shiftCnt ? (expected + shiftSum / double(shiftCnt)) : expected;
+					grid.center = modPt;
+					grid.origin = seeded;
+					grid.stepX = mod2Pix(centered(modPt) + PointF{1, 0}) - expected;
+					grid.stepY = mod2Pix(centered(modPt) + PointF{0, 1}) - expected;
+					grid.adjustOriginAndStep(LocalGrid::Axis::X, 0, 2, offsets, true);
+					grid.adjustOriginAndStep(LocalGrid::Axis::Y, 0, 2, offsets, true);
+					grid.adjustOriginAndStep(LocalGrid::Axis::X, 0, 2, offsets, true);
+					grid.adjustOriginAndStep(LocalGrid::Axis::Y, 0, 2, offsets, true);
+					if (image.isIn(grid.origin) && distance(grid.origin, seeded) < moduleSize * 2.0)
+						apP.set(gx, gy, grid.origin);
+				}
+			}
+
+			if (auto res = SampleGrid(image, dimension, dimension, mod2Pix, std::move(apP), apM, apM); res.isValid())
+				co_yield std::move(res);
+		}
+	}
 
 	// if we have not found the br alignment pattern, we check
 	// a) if we have a version 1 symbol and tried and failed with the intersection of the trace lines (#1086), or
@@ -629,6 +678,156 @@ DetectorResults SampleQR(const BitMatrix& image, const FinderPatternSet& fp)
 			mod2Pix = Mod2Pix(dimension, PointF(0, 0), {fp.tl, fp.tr, fp.tr - fp.tl + fp.bl, fp.bl});
 			co_yield SampleGrid(image, dimension, dimension, mod2Pix);
 		}
+}
+
+// Reconstruct a QR code when 1 of its 3 Finder Patterns is obstructed (pen stroke, stamp, partial cover)
+// using the 2 intact Finder Patterns + their square corner axes. Validated strictly by format BCH + Reed-Solomon!
+DetectorResults SampleQRFromTwoFPs(const BitMatrix& image, const ConcentricPattern& a, const ConcentricPattern& b)
+{
+	if (std::max(a.size, b.size) > std::min(a.size, b.size) * 1.6 + 2)
+		co_return;
+
+	const PointF v = b - a;
+	const double dist = length(v);
+	const double avgSize = 0.5 * (a.size + b.size);
+	if (avgSize < 5.0)
+		co_return;
+
+	// Estimate QR grid axes from the intact FP squares (use avgSize/7 and EstimateModuleSize for exact module size!)
+	bool hasAxes = false;
+	PointF axisU{1, 0}, axisV{0, 1};
+
+	for (const auto& fp : {a, b}) {
+		if (auto quad = FindConcentricPatternCorners(image, fp, fp.size * 2, 2)) {
+			PointF e0 = (*quad)[1] - (*quad)[0];
+			PointF e1 = (*quad)[2] - (*quad)[1];
+			if (length(e0) > 3.0 && length(e1) > 3.0) {
+				axisU = normalized(e0);
+				axisV = normalized(e1);
+				hasAxes = true;
+				break;
+			}
+		}
+	}
+
+	// Require at least one intact square corner fit to reject random non-QR false-positive FPs fast
+	if (!hasAxes)
+		co_return;
+
+	double msAB = EstimateModuleSize(image, a, b);
+	double msBA = EstimateModuleSize(image, b, a);
+	bool tryAdj = true, tryDiag = true;
+	if (dist > 1.0) {
+		PointF vn = v / dist;
+		double dU = std::abs(dot(vn, axisU));
+		double dV = std::abs(dot(vn, axisV));
+		double maxAlign = std::max(dU, dV);
+		tryAdj = (maxAlign >= 0.92);
+		tryDiag = (maxAlign <= 0.86);
+	}
+	const double ms = (tryAdj && msAB > 0 && msBA > 0) ? 0.5 * (msAB + msBA) : (avgSize / 7.0);
+	if (ms < 0.8)
+		co_return;
+
+	struct Cand {
+		PointF bl, tl, tr;
+		int dim;
+		double modSize;
+	};
+	std::vector<Cand> cands;
+	cands.reserve(8);
+
+	auto pushCand = [&](PointF p1, PointF tl, PointF p2, double sideLen) {
+		PointF tr = p2, bl = p1;
+		if (cross(tr - tl, bl - tl) < 0)
+			std::swap(tr, bl);
+
+		double rawDim = sideLen / ms + 7.0;
+		if (rawDim < 18.0 || rawDim > 182.0)
+			return;
+		int dim0 = std::clamp(static_cast<int>(std::lround((rawDim - 17.0) / 4.0)) * 4 + 17, 21, 177);
+
+		PointF br = tr + bl - tl;
+		const double margin = ms * 4.0;
+		auto inLoose = [&](PointF p) {
+			return p.x >= -margin && p.y >= -margin && p.x < image.width() + margin && p.y < image.height() + margin;
+		};
+		if (!inLoose(tl) || !inLoose(tr) || !inLoose(bl) || !inLoose(br))
+			return;
+
+		// Fast 7x7 interior ink density check (rejects empty white side immediately!)
+		int dark = 0, total = 0;
+		for (int iy = 1; iy <= 7; ++iy) {
+			double fy = iy / 8.0;
+			for (int ix = 1; ix <= 7; ++ix) {
+				double fx = ix / 8.0;
+				PointF pt = tl + fx * (tr - tl) + fy * (bl - tl);
+				if (image.isIn(pt)) {
+					if (image.get(pt))
+						++dark;
+					++total;
+				}
+			}
+		}
+		if (total < 20 || dark * 100 < total * 22 || dark * 100 > total * 78)
+			return;
+
+		cands.push_back({bl, tl, tr, dim0, sideLen / (dim0 - 7)});
+		if (std::abs(rawDim - dim0) > 1.1) {
+			int dimAlt = (rawDim > dim0) ? (dim0 + 4) : (dim0 - 4);
+			if (dimAlt >= 21 && dimAlt <= 177)
+				cands.push_back({bl, tl, tr, dimAlt, sideLen / (dimAlt - 7)});
+		}
+	};
+
+	if (tryAdj) {
+		PointF perp{-v.y, v.x};
+		pushCand(b, a, a + perp, dist);
+		pushCand(b, a, a - perp, dist);
+		pushCand(a, b, b + perp, dist);
+		pushCand(a, b, b - perp, dist);
+	}
+	if (tryDiag) {
+		const double sideLen = dist / std::numbers::sqrt2;
+		PointF mid = 0.5 * (a + b);
+		PointF hp{-0.5 * v.y, 0.5 * v.x};
+		pushCand(a, mid + hp, b, sideLen);
+		pushCand(a, mid - hp, b, sideLen);
+	}
+
+	for (const auto& c : cands) {
+		int dimension = c.dim;
+		PointF br = c.tr + c.bl - c.tl;
+		PointF brOffset{0, 0};
+
+		if (dimension > 21) {
+			const double apScale = double(dimension - 10) / (dimension - 7);
+			PointF brApEst = c.tl + apScale * (c.tr - c.tl) + apScale * (c.bl - c.tl);
+			if (image.isIn(brApEst)) {
+				if (auto brCP = LocateAlignmentPattern(image, c.modSize, brApEst)) {
+					br = *brCP;
+					brOffset = PointF{3, 3};
+				}
+			}
+		}
+
+		auto mod2Pix = Mod2Pix(dimension, brOffset, {c.tl, c.tr, br, c.bl});
+		if (!mod2Pix.isValid())
+			continue;
+
+		if (dimension >= Version::SymbolSize(7, Type::Model2).x) {
+			if (auto version = ReadVersion(image, dimension, mod2Pix)) {
+				if (std::abs(version->dimension() - dimension) <= 8 && version->dimension() != dimension) {
+					dimension = version->dimension();
+					mod2Pix = Mod2Pix(dimension, brOffset, {c.tl, c.tr, br, c.bl});
+					if (!mod2Pix.isValid())
+						continue;
+				}
+			}
+		}
+
+		co_yield SampleGrid(image, dimension, dimension, mod2Pix);
+	}
 }
 
 /**

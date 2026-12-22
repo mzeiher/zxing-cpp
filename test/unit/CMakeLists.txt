@@ -80,6 +80,7 @@ endif()
 
 if (ZXING_READERS AND ZXING_WRITERS MATCHES "OLD|BOTH")
 target_sources (UnitTest PRIVATE
+    BarcodeLocalizerTest.cpp
     $<$<BOOL:${ZXING_ENABLE_AZTEC}>:aztec/AZEncodeDecodeTest.cpp>
     $<$<BOOL:${ZXING_ENABLE_AZTEC}>:aztec/AZHighLevelEncoderTest.cpp>
     $<$<BOOL:${ZXING_ENABLE_DATAMATRIX}>:datamatrix/DMEncodeDecodeTest.cpp>

@@ -28,12 +28,13 @@ struct FinderPatternSet
 using FinderPatterns = std::vector<ConcentricPattern>;
 using FinderPatternSets = std::vector<FinderPatternSet>;
 
-FinderPatterns FindFinderPatterns(const BitMatrix& image, bool tryHarder);
+FinderPatterns FindFinderPatterns(const BitMatrix& image, bool tryHarder, int maxError = 0);
 FinderPatternSets GenerateFinderPatternSets(FinderPatterns& patterns);
 
 using DetectorResults = std::generator<DetectorResult>;
 
 DetectorResults SampleQR(const BitMatrix& image, const FinderPatternSet& fp);
+DetectorResults SampleQRFromTwoFPs(const BitMatrix& image, const ConcentricPattern& a, const ConcentricPattern& b);
 DetectorResults SampleMQR(const BitMatrix& image, const ConcentricPattern& fp);
 DetectorResults SampleRMQR(const BitMatrix& image, const ConcentricPattern& fp);
 

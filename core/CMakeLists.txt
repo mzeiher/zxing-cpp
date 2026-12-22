@@ -153,6 +153,8 @@ if (ZXING_READERS OR ZXING_WRITERS_NEW)
 endif()
 if (ZXING_READERS)
     set (COMMON_FILES ${COMMON_FILES}
+        src/BarcodeLocalizer.h
+        src/BarcodeLocalizer.cpp
         src/BinaryBitmap.h
         src/BinaryBitmap.cpp
         src/BitMatrixCursor.h
@@ -679,7 +681,8 @@ if (NOT ZXING_DISABLE_PCH)
     target_precompile_headers(ZXing PRIVATE ${PRECOMPILE_HEADERS})
 endif()
 
-if(CMAKE_BUILD_TYPE MATCHES "Release|RelWithDebInfo")
+option (ZXING_OPTIMIZE_SIZE_NON_HOT "Compile non-hot translation units with -Os to reduce binary size" ON)
+if(ZXING_OPTIMIZE_SIZE_NON_HOT AND CMAKE_BUILD_TYPE MATCHES "Release|RelWithDebInfo")
     # The following is a list of translation units that fulfill two criteria regarding the use of -Os vs -O3:
     #  1. their binary size decreases significantly
     #  2. the runtime of ReaderTest is not (measurably) affected

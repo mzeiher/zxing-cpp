@@ -57,6 +57,17 @@ BarcodesData Reader::read(const BinaryBitmap& image, int maxSymbols) const
 
 	auto allFPs = FindFinderPatterns(*binImg, _opts.tryHarder());
 
+	// On small localized ROIs (tryDownscale==false, <= 640px), if < 3 FPs found, retry with maxError=1 to catch scratched FPs
+	if (_opts.tryHarder() && !_opts.tryDownscale() && Size(allFPs) < 3 &&
+		std::max(binImg->width(), binImg->height()) <= 640) {
+		auto relaxedFPs = FindFinderPatterns(*binImg, true, 1);
+		for (const auto& rfp : relaxedFPs) {
+			if (FindIf(allFPs, [&](const auto& old) { return distance(rfp, old) < std::max(old.size, rfp.size) * 0.5; }) ==
+				allFPs.end())
+				allFPs.push_back(rfp);
+		}
+	}
+
 	std::vector<ConcentricPattern> usedFPs;
 	BarcodesData res;
 
@@ -98,6 +109,48 @@ BarcodesData Reader::read(const BinaryBitmap& image, int maxSymbols) const
 
 			if (maxSymbols && Size(res) == maxSymbols)
 				break;
+		}
+
+		// Obstructed QR recovery: if 2 unused intact FPs remain (1 FP covered by pen/stamp/cover),
+		// reconstruct the 3rd FP from their square axes and validate strictly with format BCH + RS!
+		// Skip on downscaled pyramid layers (tryDownscale==true) and inverted full-page passes.
+		const bool allowTwoFP = !_opts.tryDownscale() && !image.inverted();
+		if (_opts.tryHarder() && allowTwoFP && !(maxSymbols && Size(res) == maxSymbols)) {
+			std::vector<ConcentricPattern> unusedFPs;
+			for (const auto& fp : allFPs) {
+				if (!Contains(usedFPs, fp))
+					unusedFPs.push_back(fp);
+			}
+			if (Size(unusedFPs) >= 2 && Size(unusedFPs) <= 10) {
+				int pairsTried = 0;
+				for (int i = 0; i < Size(unusedFPs) - 1 && pairsTried < 10; ++i) {
+					if (Contains(usedFPs, unusedFPs[i]))
+						continue;
+					for (int j = i + 1; j < Size(unusedFPs) && pairsTried < 16; ++j) {
+						if (Contains(usedFPs, unusedFPs[j]))
+							continue;
+						const double d = distance(unusedFPs[i], unusedFPs[j]);
+						const double maxD = std::max(unusedFPs[i].size, unusedFPs[j].size) * 28.0;
+						if (d < std::min(unusedFPs[i].size, unusedFPs[j].size) * 1.5 || d > maxD)
+							continue;
+						++pairsTried;
+						if (decodeResult(SampleQRFromTwoFPs(*binImg, unusedFPs[i], unusedFPs[j]), BarcodeFormat::QRCode,
+										 [&](const auto& decoderResult) {
+											 return decoderResult.isValid() &&
+													(decoderResult.content().symbology.modifier != '0' ||
+													 _opts.hasFormat(BarcodeFormat::QRCodeModel1)) &&
+													(decoderResult.content().symbology.modifier != '1' ||
+													 _opts.hasFormat(BarcodeFormat::QRCodeModel2));
+										 })) {
+							usedFPs.push_back(unusedFPs[i]);
+							usedFPs.push_back(unusedFPs[j]);
+							break;
+						}
+					}
+					if (maxSymbols && Size(res) == maxSymbols)
+						break;
+				}
+			}
 		}
 	}
 

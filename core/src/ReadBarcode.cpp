@@ -12,6 +12,7 @@
 
 
 #ifdef ZXING_READERS
+#include "BarcodeLocalizer.h"
 #include "GlobalHistogramBinarizer.h"
 #include "HybridBinarizer.h"
 #include "MultiFormatReader.h"
@@ -134,15 +135,37 @@ public:
 	uint8_t* data() { return const_cast<uint8_t*>(Image::data()); }
 };
 
+template<int STRIDE, typename P>
+static LumImage ExtractLumStrided(const ImageView& iv, P projection)
+{
+	LumImage res(iv.width(), iv.height());
+	const int w = iv.width();
+	const int h = iv.height();
+	auto* __restrict dst = res.data();
+
+	for (int y = 0; y < h; ++y) {
+		const uint8_t* __restrict src = iv.data(0, y);
+		for (int x = 0; x < w; ++x)
+			*dst++ = projection(src + x * STRIDE);
+	}
+
+	return res;
+}
+
 template<typename P>
 static LumImage ExtractLum(const ImageView& iv, P projection)
 {
 	LumImage res(iv.width(), iv.height());
+	const int w = iv.width();
+	const int h = iv.height();
+	const int stride = iv.pixStride();
+	auto* __restrict dst = res.data();
 
-	auto* dst = res.data();
-	for(int y = 0; y < iv.height(); ++y)
-		for(int x = 0, w = iv.width(); x < w; ++x)
-			*dst++ = projection(iv.data(x, y));
+	for (int y = 0; y < h; ++y) {
+		const uint8_t* __restrict src = iv.data(0, y);
+		for (int x = 0; x < w; ++x, src += stride)
+			*dst++ = projection(src);
+	}
 
 	return res;
 }
@@ -158,16 +181,34 @@ class LumImagePyramid
 		buffers.emplace_back(siv.width() / N, siv.height() / N);
 		layers.push_back(buffers.back());
 		auto& div = buffers.back();
-		auto* d   = div.data();
+		auto* __restrict d = div.data();
+		const int dw = div.width();
+		const int dh = div.height();
 
-		for (int dy = 0; dy < div.height(); ++dy)
-			for (int dx = 0; dx < div.width(); ++dx) {
-				int sum = (N * N) / 2;
+		if (siv.pixStride() == 1) {
+			for (int dy = 0; dy < dh; ++dy) {
+				const uint8_t* rows[N];
 				for (int ty = 0; ty < N; ++ty)
-					for (int tx = 0; tx < N; ++tx)
-						sum += *siv.data(dx * N + tx, dy * N + ty);
-				*d++ = sum / (N * N);
+					rows[ty] = siv.data(0, dy * N + ty);
+				for (int dx = 0; dx < dw; ++dx) {
+					int sum = (N * N) / 2;
+					const int sx = dx * N;
+					for (int ty = 0; ty < N; ++ty)
+						for (int tx = 0; tx < N; ++tx)
+							sum += rows[ty][sx + tx];
+					*d++ = static_cast<uint8_t>(sum / (N * N));
+				}
 			}
+		} else {
+			for (int dy = 0; dy < dh; ++dy)
+				for (int dx = 0; dx < dw; ++dx) {
+					int sum = (N * N) / 2;
+					for (int ty = 0; ty < N; ++ty)
+						for (int tx = 0; tx < N; ++tx)
+							sum += *siv.data(dx * N + tx, dy * N + ty);
+					*d++ = static_cast<uint8_t>(sum / (N * N));
+				}
+		}
 	}
 
 	void addLayer(int factor)
@@ -211,11 +252,11 @@ ImageView SetupLumImageView(ImageView iv, LumImage& lum, const ReaderOptions& op
 	if (opts.binarizer() == Binarizer::GlobalHistogram || opts.binarizer() == Binarizer::LocalAverage) {
 		// manually spell out the 3 most common pixel formats to get at least gcc to vectorize the code
 		if (iv.format() == ImageFormat::RGB && iv.pixStride() == 3) {
-			lum = ExtractLum(iv, [](const uint8_t* src) { return RGBToLum(src[0], src[1], src[2]); });
+			lum = ExtractLumStrided<3>(iv, [](const uint8_t* src) { return RGBToLum(src[0], src[1], src[2]); });
 		} else if (iv.format() == ImageFormat::RGBA && iv.pixStride() == 4) {
-			lum = ExtractLum(iv, [](const uint8_t* src) { return RGBToLum(src[0], src[1], src[2]); });
+			lum = ExtractLumStrided<4>(iv, [](const uint8_t* src) { return RGBToLum(src[0], src[1], src[2]); });
 		} else if (iv.format() == ImageFormat::BGR && iv.pixStride() == 3) {
-			lum = ExtractLum(iv, [](const uint8_t* src) { return RGBToLum(src[2], src[1], src[0]); });
+			lum = ExtractLumStrided<3>(iv, [](const uint8_t* src) { return RGBToLum(src[2], src[1], src[0]); });
 		} else if (iv.format() != ImageFormat::Lum) {
 			lum = ExtractLum(iv, [r = RedIndex(iv.format()), g = GreenIndex(iv.format()), b = BlueIndex(iv.format())](
 									 const uint8_t* src) { return RGBToLum(src[r], src[g], src[b]); });
@@ -255,7 +296,9 @@ Barcodes ReadBarcodes(const ImageView& _iv, const ReaderOptions& opts)
 
 	LumImage lum;
 	ImageView iv = SetupLumImageView(_iv, lum, opts);
-	MultiFormatReader reader(opts);
+	ReaderOptions fullResOpts = opts;
+	fullResOpts.tryDownscale(false);
+	MultiFormatReader reader(fullResOpts);
 
 	if (opts.isPure()) {
 		auto res = reader.read(*CreateBitmap(opts.binarizer(), iv), 1);
@@ -263,6 +306,11 @@ Barcodes ReadBarcodes(const ImageView& _iv, const ReaderOptions& opts)
 			res.front().setReaderOptions(opts);
 		return res;
 	}
+
+	std::unique_ptr<MultiFormatReader> downscaledReader;
+	LumImagePyramid pyramid(iv, opts.downscaleThreshold() * opts.tryDownscale(), opts.downscaleFactor());
+	if (pyramid.layers.size() > 1)
+		downscaledReader = std::make_unique<MultiFormatReader>(opts);
 
 	std::unique_ptr<MultiFormatReader> closedReader;
 	using enum BarcodeFormat;
@@ -272,7 +320,17 @@ Barcodes ReadBarcodes(const ImageView& _iv, const ReaderOptions& opts)
 		closedOptions.formats(opts.formats().empty() ? formatsBenefittingFromClosing : formatsBenefittingFromClosing & opts.formats());
 		closedReader = std::make_unique<MultiFormatReader>(closedOptions);
 	}
-	LumImagePyramid pyramid(iv, opts.downscaleThreshold() * opts.tryDownscale(), opts.downscaleFactor());
+
+	auto isDuplicate = [](const Barcodes& list, const Barcode& r) {
+		return std::any_of(list.begin(), list.end(), [&](const Barcode& e) {
+			if (e == r)
+				return true;
+			if (e.format() != r.format() || e.bytes() != r.bytes() || e.error() != r.error())
+				return false;
+			return HaveIntersectingBoundingBoxes(e.position(), r.position()) ||
+				   IsInside(Center(e.position()), r.position()) || IsInside(Center(r.position()), e.position());
+		});
+	};
 
 	Barcodes res;
 	int maxSymbols = opts.maxNumberOfSymbols() ? opts.maxNumberOfSymbols() : INT_MAX;
@@ -291,14 +349,15 @@ Barcodes ReadBarcodes(const ImageView& _iv, const ReaderOptions& opts)
 			}
 
 			// TODO: check if closing after invert would be beneficial
+			const auto& activeReader = (iv.width() != _iv.width() && downscaledReader) ? *downscaledReader : reader;
 			for (int invert = 0; invert <= static_cast<int>(opts.tryInvert() && !close); ++invert) {
 				if (invert)
 					bitmap->invert();
-				auto rs = (close ? *closedReader : reader).read(*bitmap, maxSymbols);
+				auto rs = (close ? *closedReader : activeReader).read(*bitmap, maxSymbols);
 				for (auto& r : rs) {
 					if (iv.width() != _iv.width())
 						r.d->position = Scale(r.position(), _iv.width() / iv.width());
-					if (!Contains(res, r)) {
+					if (!isDuplicate(res, r)) {
 						r.setReaderOptions(opts);
 						r.d->isInverted = bitmap->inverted();
 						res.push_back(std::move(r));
@@ -307,6 +366,18 @@ Barcodes ReadBarcodes(const ImageView& _iv, const ReaderOptions& opts)
 				}
 				if (maxSymbols <= 0)
 					return res;
+			}
+		}
+	}
+
+	if (maxSymbols > 0 && opts.tryHarder() && opts.tryRotate() && iv.format() == ImageFormat::Lum) {
+		auto roiRes = DetectAndReadDeskewedROIs(iv, opts, reader, res, maxSymbols);
+		for (auto& r : roiRes) {
+			if (!isDuplicate(res, r)) {
+				res.push_back(std::move(r));
+				--maxSymbols;
+				if (maxSymbols <= 0)
+					break;
 			}
 		}
 	}

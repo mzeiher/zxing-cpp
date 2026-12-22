@@ -790,14 +790,45 @@ static BarcodeData ScanCandidate(const BitMatrix& image, const Cluster& lraps)
 	return MatrixBarcode(std::move(decoderResult), DetectorResult({}, std::move(pos)), BarcodeFormat::MicroPDF417);
 }
 
+static bool HasRotatedCandidates(const BitMatrix& image, bool tryHarder)
+{
+	const int height = image.width(); // rotated height == original width
+	const int width = image.height();
+	if (height < 4 || width < 27)
+		return false;
+
+	int margin = tryHarder ? std::min(8, height / 44) : height / 4;
+	int minSkip = std::clamp(height / 44 * 2, 2, 8);
+	int skip = tryHarder ? minSkip : std::max((height - 2 * margin) / 32, minSkip);
+
+	PatternRow row;
+	int hits = 0;
+	for (int y = margin; y < height - margin; y += skip) {
+		GetPatternRow(image, y, row, true);
+		auto [v1, idx1] = FindLRAP(row);
+		if (v1.isValid() && ++hits >= 4)
+			return true;
+		std::ranges::reverse(row);
+		auto [v2, idx2] = FindLRAP(row);
+		if (v2.isValid() && ++hits >= 4)
+			return true;
+	}
+	return false;
+}
+
 BarcodesData Reader::read(const BinaryBitmap& image, int maxSymbols) const
 {
 	BarcodesData res;
 	// TODO: implement proper isPure mode (performace)
 	bool tryRotate = _opts.tryRotate() && !_opts.isPure();
+	auto baseImg = image.getBitMatrix(false);
+	if (!baseImg)
+		return {};
+
 	for (int rotate90 = 0; rotate90 <= static_cast<int>(tryRotate); ++rotate90) {
-		// TODO: implement rotation support without full image rotation (performance)
-		auto binImg = image.getBitMatrix(rotate90);
+		if (rotate90 && !HasRotatedCandidates(*baseImg, _opts.tryHarder()))
+			continue;
+		auto binImg = rotate90 ? image.getBitMatrix(true) : baseImg;
 		if (!binImg)
 			return {};
 

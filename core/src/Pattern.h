@@ -422,14 +422,15 @@ void GetPatternRow(Range<I> b_row, PatternRow& p_row)
 		p_row.push_back(0); // last value is number of white pixels, here 0
 #else
 	p_row.resize(b_row.size() + 2);
-	std::fill(p_row.begin(), p_row.end(), 0);
 
 	auto bitPos = b_row.begin();
 	const auto bitPosEnd = b_row.end();
 	auto intPos = p_row.data();
 
 	if (*bitPos)
-		intPos++; // first value is number of white pixels, here 0
+		*intPos++ = 0; // first value is number of white pixels, here 0
+
+	PatternType run = 0;
 
 	// The following code has been observed to cause a speedup of up to 30% on large images on an AVX cpu
 	// and on an a Google Pixel 3 Android phone. Your mileage may vary.
@@ -449,10 +450,11 @@ void GetPatternRow(Range<I> b_row, PatternRow& p_row)
 #else
 				int step = std::countl_zero(z) / 8 + 1;
 #endif
-				(*intPos++) += step;
+				*intPos++ = static_cast<PatternType>(run + step);
+				run = 0;
 				bitPtr += step;
 			} else {
-				(*intPos) += sizeof(simd_t);
+				run += sizeof(simd_t);
 				bitPtr += sizeof(simd_t);
 			}
 		}
@@ -461,15 +463,18 @@ void GetPatternRow(Range<I> b_row, PatternRow& p_row)
 	}
 
 	while (++bitPos != bitPosEnd) {
-		++(*intPos);
-		intPos += bitPos[0] != bitPos[-1];
+		++run;
+		if (bitPos[0] != bitPos[-1]) {
+			*intPos++ = run;
+			run = 0;
+		}
 	}
-	++(*intPos);
+	*intPos++ = static_cast<PatternType>(run + 1);
 
 	if (bitPos[-1])
-		intPos++;
+		*intPos++ = 0; // last value is number of white pixels, here 0
 
-	p_row.resize(intPos - p_row.data() + 1);
+	p_row.resize(intPos - p_row.data());
 #endif
 }
 

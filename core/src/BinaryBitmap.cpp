@@ -75,21 +75,63 @@ void BinaryBitmap::invert()
 	_inverted = !_inverted;
 }
 
-template <typename F>
-void SumFilter(const BitMatrix& in, BitMatrix& out, F func)
+static void Dilate3x3(const BitMatrix& in, BitMatrix& out, std::vector<uint8_t>& rowBuf0, std::vector<uint8_t>& rowBuf1,
+					  std::vector<uint8_t>& rowBuf2)
 {
-	assert(in.height() >= 3 && in.width() >= 3);
+	const int w = in.width();
+	const int h = in.height();
+	assert(h >= 3 && w >= 3);
 
-	const auto* in0 = in.row(0).begin();
-	const auto* in1 = in.row(1).begin();
-	const auto* in2 = in.row(2).begin();
+	auto horizOr = [w](const uint8_t* __restrict src, uint8_t* __restrict dst) {
+		for (int x = 1; x < w - 1; ++x)
+			dst[x] = src[x - 1] | src[x] | src[x + 1];
+	};
 
-	for (auto *out1 = out.row(1).begin() + 1, *end = out.row(out.height() - 1).begin() - 1; out1 != end; ++in0, ++in1, ++in2, ++out1) {
-		int sum = 0;
-		for (int j = 0; j < 3; ++j)
-			sum += in0[j] + in1[j] + in2[j];
+	uint8_t* r0 = rowBuf0.data();
+	uint8_t* r1 = rowBuf1.data();
+	uint8_t* r2 = rowBuf2.data();
+	horizOr(in.row(0).begin(), r0);
+	horizOr(in.row(1).begin(), r1);
 
-		*out1 = func(sum);
+	for (int y = 1; y < h - 1; ++y) {
+		horizOr(in.row(y + 1).begin(), r2);
+		uint8_t* __restrict dst = out.row(y).begin();
+		for (int x = 1; x < w - 1; ++x)
+			dst[x] = r0[x] | r1[x] | r2[x];
+		auto* tmp = r0;
+		r0 = r1;
+		r1 = r2;
+		r2 = tmp;
+	}
+}
+
+static void Erode3x3(const BitMatrix& in, BitMatrix& out, std::vector<uint8_t>& rowBuf0, std::vector<uint8_t>& rowBuf1,
+					 std::vector<uint8_t>& rowBuf2)
+{
+	const int w = in.width();
+	const int h = in.height();
+	assert(h >= 3 && w >= 3);
+
+	auto horizAnd = [w](const uint8_t* __restrict src, uint8_t* __restrict dst) {
+		for (int x = 1; x < w - 1; ++x)
+			dst[x] = src[x - 1] & src[x] & src[x + 1];
+	};
+
+	uint8_t* r0 = rowBuf0.data();
+	uint8_t* r1 = rowBuf1.data();
+	uint8_t* r2 = rowBuf2.data();
+	horizAnd(in.row(0).begin(), r0);
+	horizAnd(in.row(1).begin(), r1);
+
+	for (int y = 1; y < h - 1; ++y) {
+		horizAnd(in.row(y + 1).begin(), r2);
+		uint8_t* __restrict dst = out.row(y).begin();
+		for (int x = 1; x < w - 1; ++x)
+			dst[x] = r0[x] & r1[x] & r2[x];
+		auto* tmp = r0;
+		r0 = r1;
+		r1 = r2;
+		r2 = tmp;
 	}
 }
 
@@ -101,11 +143,11 @@ void BinaryBitmap::close()
 	if (_cache->matrix) {
 		auto& matrix = *const_cast<BitMatrix*>(_cache->matrix.get());
 		BitMatrix tmp(matrix.width(), matrix.height());
+		std::vector<uint8_t> r0(matrix.width()), r1(matrix.width()), r2(matrix.width());
 
-		// dilate
-		SumFilter(matrix, tmp, [](int sum) { return (sum > 0 * BitMatrix::SET_V) * BitMatrix::SET_V; });
-		// erode
-		SumFilter(tmp, matrix, [](int sum) { return (sum == 9 * BitMatrix::SET_V) * BitMatrix::SET_V; });
+		// separable 3x3 morphological closing (dilate then erode)
+		Dilate3x3(matrix, tmp, r0, r1, r2);
+		Erode3x3(tmp, matrix, r0, r1, r2);
 	}
 	_cache->transposed.reset();
 	_closed = true;

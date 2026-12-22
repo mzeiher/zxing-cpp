@@ -31,6 +31,7 @@ extern "C" const ZXing::Barcode* ZXing_Barcodes_at(const std::vector<ZXing::Barc
 namespace ZXing {
 
 class CreatorOptions;
+class MultiFormatReader;
 class ReaderOptions;
 class WriterOptions;
 class Barcode;
@@ -76,6 +77,7 @@ class Barcode
 
 	friend Barcode MergeStructuredAppendSequence(const Barcodes&);
 	friend Barcodes ReadBarcodes(const ImageView&, const ReaderOptions&);
+	friend Barcodes DetectAndReadDeskewedROIs(const ImageView&, const ReaderOptions&, const MultiFormatReader&, const Barcodes&, int);
 	friend Barcode CreateBarcode(const void*, int, int, const CreatorOptions&);
 	friend Image WriteBarcodeToImage(const Barcode&, const WriterOptions&);
 	friend std::string WriteBarcodeToSVG(const Barcode&, const WriterOptions&);

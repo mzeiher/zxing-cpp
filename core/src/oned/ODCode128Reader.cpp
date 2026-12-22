@@ -166,7 +166,7 @@ BarcodeData Code128Reader::decodePattern(int rowNumber, PatternView& next, std::
 		return code;
 	};
 
-	next = FindLeftGuard(next, minCharCount * CHAR_LEN, START_PATTERN_PREFIX, QUIET_ZONE);
+	next = FindLeftGuard<true>(next, minCharCount * CHAR_LEN, START_PATTERN_PREFIX, QUIET_ZONE);
 	if (!next.isValid())
 		return {};
 

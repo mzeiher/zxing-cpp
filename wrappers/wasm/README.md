@@ -21,6 +21,9 @@ These CMake options let applications choose which wrapper features and optimizat
 | `-DZXING_WASM_EXCEPTIONS=wasm` | Uses native WebAssembly exceptions instead of JavaScript exception emulation. This requires WebAssembly exception handling support in the target runtime; the default `js` mode has broader compatibility. |
 | `-DZXING_ENABLE_<FORMAT>=OFF` | Drops support for a format family: `1D`, `AZTEC`, `DATAMATRIX`, `MAXICODE`, `PDF417`, `QRCODE`. |
 | `-DZXING_WASM_LTO=OFF` | Disables link time optimization, which is enabled by default. |
+| `-DZXING_WASM_SIMD=ON` | Enables WebAssembly SIMD128 (`-msimd128 -mbulk-memory`), enabled by default. |
+| `-DZXING_WASM_RELAXED_SIMD=ON` | Enables WebAssembly Relaxed SIMD (`-mrelaxed-simd`) for Node.js 22+ / Chrome 114+. |
+| `-DZXING_WASM_NODE_OPTIMIZED=ON` | Node.js speed preset: `-O3`, SIMD128, native WASM exceptions, `ENVIRONMENT=node`, and disables `-Os` per-file overrides. |
 | `-DCMAKE_BUILD_TYPE=MinSizeRel` | Optimizes for size (`-Os`) instead of speed (`-O3`). |
 | `-DCMAKE_EXE_LINKER_FLAGS=-sMALLOC=emmalloc` | Uses emscripten's smaller (but simpler) memory allocator. |
 

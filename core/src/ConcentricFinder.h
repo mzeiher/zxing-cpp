@@ -112,14 +112,12 @@ std::optional<QuadrilateralF> FitSquareToPoints(const BitMatrix& image, PointF c
 std::optional<QuadrilateralF> FindConcentricPatternCorners(const BitMatrix& image, PointF center, int range, int ringIndex);
 
 template <bool E2E = false, typename PATTERN>
-std::optional<ConcentricPattern> LocateConcentricPattern(const BitMatrix& image, PATTERN pattern, PointF center, int width)
+std::optional<ConcentricPattern> LocateConcentricPattern(const BitMatrix& image, PATTERN pattern, PointF center, int width,
+														 int maxError = 0)
 {
 	auto cur = BitMatrixCursor(image, PointI(center), {});
 	int range = width * 2;
 	int minSpread = image.width(), maxSpread = 0;
-	// TODO: setting maxError to 1 can substantially help with detecting symbols with low print quality resulting in damaged
-	// finder patterns, but it substantially increases the runtime (approx. 20% slower for the falsepositive images).
-	int maxError = 0;
 	for (auto d : {PointI{0, 1}, {1, 0}}) {
 		int spread = CheckSymmetricPattern<E2E>(cur.setDirection(d), pattern, range, true);
 		if (spread)

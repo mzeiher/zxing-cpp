@@ -7,6 +7,7 @@
 #include "ReadBarcode.h"
 #include "ZXAlgorithms.h"
 
+#include <algorithm>
 #include <emscripten/bind.h>
 #include <emscripten/val.h>
 #include <memory>
@@ -30,19 +31,37 @@ struct ReadResult
 	std::string symbologyIdentifier{};
 };
 
-std::vector<ReadResult> readBarcodes(ImageView iv, bool tryHarder, const std::string& format, int maxSymbols)
+struct WasmReaderOptions
+{
+	std::string formats{};
+	bool tryHarder = true;
+	bool tryRotate = true;
+	bool tryInvert = true;
+	bool tryDownscale = true;
+	bool tryDenoise = false;
+	bool isPure = false;
+	bool returnErrors = false;
+	std::string binarizer = "LocalAverage";
+	int downscaleFactor = 3;
+	int downscaleThreshold = 500;
+	int minLineCount = 2;
+	int maxNumberOfSymbols = 0xff;
+};
+
+static Binarizer ParseBinarizer(const std::string& name)
+{
+	if (name == "GlobalHistogram")
+		return Binarizer::GlobalHistogram;
+	if (name == "FixedThreshold")
+		return Binarizer::FixedThreshold;
+	if (name == "BoolCast")
+		return Binarizer::BoolCast;
+	return Binarizer::LocalAverage;
+}
+
+std::vector<ReadResult> readBarcodesWithReaderOptions(ImageView iv, const ReaderOptions& opts)
 {
 	try {
-		auto opts = ReaderOptions()
-			.tryHarder(tryHarder)
-			.tryRotate(tryHarder)
-			.tryInvert(tryHarder)
-			.tryDownscale(tryHarder)
-			.tryDenoise(tryHarder)
-			.formats(BarcodeFormatsFromString(format))
-//			.returnErrors(maxSymbols > 1)
-			.maxNumberOfSymbols(maxSymbols);
-
 		auto barcodes = ReadBarcodes(iv, opts);
 
 		std::vector<ReadResult> readResults{};
@@ -71,6 +90,39 @@ std::vector<ReadResult> readBarcodes(ImageView iv, bool tryHarder, const std::st
 	return {};
 }
 
+std::vector<ReadResult> readBarcodes(ImageView iv, bool tryHarder, const std::string& format, int maxSymbols)
+{
+	auto opts = ReaderOptions()
+		.tryHarder(tryHarder)
+		.tryRotate(tryHarder)
+		.tryInvert(tryHarder)
+		.tryDownscale(tryHarder)
+		.tryDenoise(tryHarder)
+		.formats(BarcodeFormatsFromString(format))
+//		.returnErrors(maxSymbols > 1)
+		.maxNumberOfSymbols(maxSymbols);
+
+	return readBarcodesWithReaderOptions(iv, opts);
+}
+
+static ReaderOptions ToReaderOptions(const WasmReaderOptions& wasmOpts)
+{
+	return ReaderOptions()
+		.formats(BarcodeFormatsFromString(wasmOpts.formats))
+		.tryHarder(wasmOpts.tryHarder)
+		.tryRotate(wasmOpts.tryRotate)
+		.tryInvert(wasmOpts.tryInvert)
+		.tryDownscale(wasmOpts.tryDownscale)
+		.tryDenoise(wasmOpts.tryDenoise)
+		.isPure(wasmOpts.isPure)
+		.returnErrors(wasmOpts.returnErrors)
+		.binarizer(ParseBinarizer(wasmOpts.binarizer))
+		.downscaleFactor(static_cast<uint8_t>(std::clamp(wasmOpts.downscaleFactor, 2, 4)))
+		.downscaleThreshold(static_cast<uint16_t>(std::max(0, wasmOpts.downscaleThreshold)))
+		.minLineCount(static_cast<uint8_t>(std::max(1, wasmOpts.minLineCount)))
+		.maxNumberOfSymbols(static_cast<uint8_t>(std::clamp(wasmOpts.maxNumberOfSymbols, 0, 255)));
+}
+
 #if ZXING_WASM_IMAGE_DECODING
 std::vector<ReadResult> readBarcodesFromImage(int bufferPtr, int bufferLength, bool tryHarder, std::string format, int maxSymbols)
 {
@@ -82,6 +134,18 @@ std::vector<ReadResult> readBarcodesFromImage(int bufferPtr, int bufferLength, b
 		return {{"", "", {}, "Error loading image"}};
 
 	return readBarcodes({buffer.get(), width, height, ImageFormat::Lum}, tryHarder, format, maxSymbols);
+}
+
+std::vector<ReadResult> readBarcodesFromImageWithOptions(int bufferPtr, int bufferLength, WasmReaderOptions wasmOpts)
+{
+	int width, height, channels;
+	std::unique_ptr<stbi_uc, void (*)(void*)> buffer(
+		stbi_load_from_memory(reinterpret_cast<const unsigned char*>(bufferPtr), bufferLength, &width, &height, &channels, 1),
+		stbi_image_free);
+	if (buffer == nullptr)
+		return {{"", "", {}, "Error loading image"}};
+
+	return readBarcodesWithReaderOptions({buffer.get(), width, height, ImageFormat::Lum}, ToReaderOptions(wasmOpts));
 }
 
 ReadResult readBarcodeFromImage(int bufferPtr, int bufferLength, bool tryHarder, std::string format)
@@ -100,9 +164,42 @@ ReadResult readBarcodeFromPixmap(int bufferPtr, int imgWidth, int imgHeight, boo
 	return FirstOrDefault(readBarcodesFromPixmap(bufferPtr, imgWidth, imgHeight, tryHarder, format, 1));
 }
 
+std::vector<ReadResult> readBarcodesFromGrayscale(int bufferPtr, int imgWidth, int imgHeight, bool tryHarder, std::string format, int maxSymbols)
+{
+	return readBarcodes({reinterpret_cast<uint8_t*>(bufferPtr), imgWidth, imgHeight, ImageFormat::Lum}, tryHarder, format, maxSymbols);
+}
+
+std::vector<ReadResult> readBarcodesFromBuffer(int bufferPtr, int imgWidth, int imgHeight, int channels, WasmReaderOptions wasmOpts)
+{
+	ImageFormat fmt = ImageFormat::RGBA;
+	if (channels == 1)
+		fmt = ImageFormat::Lum;
+	else if (channels == 3)
+		fmt = ImageFormat::RGB;
+	else if (channels != 4)
+		return {{"", "", {}, "Unsupported channel count (expected 1, 3, or 4)"}};
+
+	return readBarcodesWithReaderOptions({reinterpret_cast<uint8_t*>(bufferPtr), imgWidth, imgHeight, fmt}, ToReaderOptions(wasmOpts));
+}
+
 EMSCRIPTEN_BINDINGS(BarcodeReader)
 {
 	using namespace emscripten;
+
+	value_object<WasmReaderOptions>("ReaderOptions")
+		.field("formats", &WasmReaderOptions::formats)
+		.field("tryHarder", &WasmReaderOptions::tryHarder)
+		.field("tryRotate", &WasmReaderOptions::tryRotate)
+		.field("tryInvert", &WasmReaderOptions::tryInvert)
+		.field("tryDownscale", &WasmReaderOptions::tryDownscale)
+		.field("tryDenoise", &WasmReaderOptions::tryDenoise)
+		.field("isPure", &WasmReaderOptions::isPure)
+		.field("returnErrors", &WasmReaderOptions::returnErrors)
+		.field("binarizer", &WasmReaderOptions::binarizer)
+		.field("downscaleFactor", &WasmReaderOptions::downscaleFactor)
+		.field("downscaleThreshold", &WasmReaderOptions::downscaleThreshold)
+		.field("minLineCount", &WasmReaderOptions::minLineCount)
+		.field("maxNumberOfSymbols", &WasmReaderOptions::maxNumberOfSymbols);
 
 	value_object<ReadResult>("ReadResult")
 		.field("format", &ReadResult::format)
@@ -125,7 +222,10 @@ EMSCRIPTEN_BINDINGS(BarcodeReader)
 #if ZXING_WASM_IMAGE_DECODING
 	function("readBarcodeFromImage", &readBarcodeFromImage);
 	function("readBarcodesFromImage", &readBarcodesFromImage);
+	function("readBarcodesFromImageWithOptions", &readBarcodesFromImageWithOptions);
 #endif
 	function("readBarcodeFromPixmap", &readBarcodeFromPixmap);
 	function("readBarcodesFromPixmap", &readBarcodesFromPixmap);
+	function("readBarcodesFromGrayscale", &readBarcodesFromGrayscale);
+	function("readBarcodesFromBuffer", &readBarcodesFromBuffer);
 };

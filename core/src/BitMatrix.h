@@ -38,11 +38,8 @@ class BitMatrix
 
 	const data_t& get(int i) const
 	{
-#if 1
-		return _bits.at(i);
-#else
+		assert(i >= 0 && i < static_cast<int>(_bits.size()));
 		return _bits[i];
-#endif
 	}
 
 	data_t& get(int i) { return const_cast<data_t&>(static_cast<const BitMatrix*>(this)->get(i)); }
@@ -96,13 +93,13 @@ public:
 	void flip(int x, int y)
 	{
 		auto& v = get(y * _width + x);
-		v = !v;
+		v = v ? UNSET_V : SET_V;
 	}
 
 	void flipAll()
 	{
 		for (auto& i : _bits)
-			i = !i * SET_V;
+			i = static_cast<data_t>(~i);
 	}
 
 	/**
