@@ -1455,22 +1455,27 @@ static bool IsLikelyInvertedSticker(const ImageView& crop, uint8_t outerBorderLu
 	const int h = crop.height();
 	if (w < 24 || h < 24)
 		return outerBorderLum < 100;
-	int dark = 0, total = 0;
-	// Sample inner 66% to avoid white page padding around a dark sticker
-	const int x0 = w / 6, x1 = w - w / 6;
-	const int y0 = h / 6, y1 = h - h / 6;
-	for (int y = y0; y < y1; y += 2) {
-		const uint8_t* r = crop.data(0, y);
-		for (int x = x0; x < x1; x += 2) {
-			if (r[x] < 110)
-				++dark;
-			++total;
+
+	auto darkPctInBox = [&](int x0, int y0, int x1, int y1) -> int {
+		int dark = 0, total = 0;
+		for (int y = y0; y < y1; y += 2) {
+			const uint8_t* r = crop.data(0, y);
+			for (int x = x0; x < x1; x += 2) {
+				if (r[x] < 110)
+					++dark;
+				++total;
+			}
 		}
-	}
-	if (total == 0)
-		return false;
-	const int darkPct = (dark * 100) / total;
-	return (outerBorderLum < 100 && darkPct >= 45) || darkPct >= 56;
+		return total > 0 ? (dark * 100) / total : 0;
+	};
+
+	// Check 10%-trimmed box, inner 66% box, and horizontal-strip box (w/10..9w/10 x h/6..5h/6):
+	// the horizontal strip excludes top/bottom white padV while keeping 10-module dark 1D quiet zones!
+	const int trimPct = darkPctInBox(w / 10, h / 10, w - w / 10, h - h / 10);
+	const int innerPct = darkPctInBox(w / 6, h / 6, w - w / 6, h - h / 6);
+	const int stripPct = darkPctInBox(w / 10, h / 6, w - w / 10, h - h / 6);
+	return (outerBorderLum < 100 && std::max({trimPct, innerPct, stripPct}) >= 45) || trimPct >= 58 || innerPct >= 56 ||
+		   stripPct >= 56;
 }
 
 #ifdef ZXING_ENABLE_1D

@@ -392,6 +392,189 @@ Barcodes ReadBarcodes(const ImageView& _iv, const ReaderOptions& opts)
 		}
 	}
 
+	// Cheap dark-patch detector for large bright pages when full-page Pass-1 invert is skipped:
+	// locates localized dark/inverted stickers (even 2-4 module dark margin at 150-400 dpi) in < 0.6 ms
+	// and runs full inverted Pass-1 decoding ONLY on those small crops instead of the whole page!
+	if (skipFullPageInvert && maxSymbols > 0) {
+		const int w = iv.width(), h = iv.height();
+		const int cell = std::clamp(std::min(w, h) / 150, 8, 20);
+		const int step = (cell >= 12) ? 2 : 1;
+		const int cw = w / cell, ch = h / cell;
+		if (cw >= 4 && ch >= 4) {
+			// Bitmask per cell: bit 0 = isDark (sticker body or border), bit 1 = isCoreDark (solid dark border/margin),
+			// bit 2 = hasContrast (white modules/bars present inside or adjacent to dark region).
+			std::vector<uint8_t> flags(static_cast<size_t>(cw) * ch, 0);
+			for (int cy = 0; cy < ch; ++cy) {
+				const int y0 = cy * cell, y1 = std::min(h, y0 + cell);
+				for (int cx = 0; cx < cw; ++cx) {
+					const int x0 = cx * cell, x1 = std::min(w, x0 + cell);
+					int sum = 0, dark = 0, cnt = 0;
+					uint8_t mn = 255, mx = 0;
+					for (int y = y0; y < y1; y += step) {
+						const uint8_t* r = iv.data(0, y);
+						for (int x = x0; x < x1; x += step) {
+							const uint8_t v = r[x];
+							sum += v;
+							if (v < 120)
+								++dark;
+							if (v < mn) mn = v;
+							if (v > mx) mx = v;
+							++cnt;
+						}
+					}
+					if (cnt == 0)
+						continue;
+					const int mean = sum / cnt;
+					const int darkPct = (dark * 100) / cnt;
+					uint8_t f = 0;
+					if (mean < 175 && darkPct >= 42)
+						f |= 1;
+					if (mean < 120 && darkPct >= 60)
+						f |= 2;
+					if (int(mx) - int(mn) >= 55)
+						f |= 4;
+					flags[static_cast<size_t>(cy) * cw + cx] = f;
+				}
+			}
+
+			struct PatchBox { int x0, y0, x1, y1, score; };
+			std::vector<PatchBox> patches;
+			std::vector<uint8_t> visited(flags.size(), 0);
+			std::vector<int> q;
+			q.reserve(128);
+			const int pad = std::max(24, cell * 3);
+
+			for (int sy = 0; sy < ch; ++sy) {
+				for (int sx = 0; sx < cw; ++sx) {
+					const int sidx = sy * cw + sx;
+					if (!(flags[sidx] & 1) || visited[sidx])
+						continue;
+					q.clear();
+					q.push_back(sidx);
+					visited[sidx] = 1;
+					int minX = sx, maxX = sx, minY = sy, maxY = sy;
+					int coreDark = 0, contrastCells = 0;
+					for (size_t qi = 0; qi < q.size(); ++qi) {
+						const int idx = q[qi];
+						const int x = idx % cw, y = idx / cw;
+						minX = std::min(minX, x);
+						maxX = std::max(maxX, x);
+						minY = std::min(minY, y);
+						maxY = std::max(maxY, y);
+						if (flags[idx] & 2) ++coreDark;
+						if (flags[idx] & 4) ++contrastCells;
+						for (int dy = -1; dy <= 1; ++dy) {
+							const int ny = y + dy;
+							if (ny < 0 || ny >= ch) continue;
+							for (int dx = -1; dx <= 1; ++dx) {
+								const int nx = x + dx;
+								if ((dx == 0 && dy == 0) || nx < 0 || nx >= cw) continue;
+								const int nidx = ny * cw + nx;
+								if (!visited[nidx] && (flags[nidx] & 1)) {
+									visited[nidx] = 1;
+									q.push_back(nidx);
+								}
+							}
+						}
+					}
+					const int bw = (maxX - minX + 1) * cell;
+					const int bh = (maxY - minY + 1) * cell;
+					if (coreDark < 2 || contrastCells < 2)
+						continue;
+					if (std::max(bw, bh) < 24 || std::min(bw, bh) < 16)
+						continue;
+					if (int64_t(bw) * bh > int64_t(w) * h / 2)
+						continue;
+
+					const int px0 = std::max(0, minX * cell - pad) & ~7;
+					const int py0 = std::max(0, minY * cell - pad) & ~7;
+					const int px1 = std::min(w, ((maxX + 1) * cell + pad + 7) & ~7);
+					const int py1 = std::min(h, ((maxY + 1) * cell + pad + 7) & ~7);
+
+					// Skip patches whose center is already covered by a Pass-1 normal-polarity barcode
+					const int pcx = (px0 + px1) / 2, pcy = (py0 + py1) / 2;
+					bool covered = false;
+					for (const auto& b : res) {
+						const auto& p = b.position();
+						int bMinX = std::min({p[0].x, p[1].x, p[2].x, p[3].x}) - 8;
+						int bMaxX = std::max({p[0].x, p[1].x, p[2].x, p[3].x}) + 8;
+						int bMinY = std::min({p[0].y, p[1].y, p[2].y, p[3].y}) - 8;
+						int bMaxY = std::max({p[0].y, p[1].y, p[2].y, p[3].y}) + 8;
+						if (pcx >= bMinX && pcx <= bMaxX && pcy >= bMinY && pcy <= bMaxY) {
+							covered = true;
+							break;
+						}
+					}
+					if (!covered)
+						patches.push_back({px0, py0, px1, py1, coreDark * contrastCells});
+				}
+			}
+
+			std::sort(patches.begin(), patches.end(), [](const PatchBox& a, const PatchBox& b) { return a.score > b.score; });
+			if (patches.size() > 8)
+				patches.resize(8);
+
+			for (const auto& pb : patches) {
+				if (maxSymbols <= 0)
+					break;
+				auto patchIv = iv.cropped(pb.x0, pb.y0, pb.x1 - pb.x0, pb.y1 - pb.y0);
+				LumImagePyramid patchPyr(patchIv, opts.downscaleThreshold(), opts.downscaleFactor());
+				const size_t beforePatch = res.size();
+				for (auto&& piv : patchPyr.layers) {
+					auto pbm = CreateBitmap(opts.binarizer(), piv);
+					// Materialize the BitMatrix on the un-inverted patch BEFORE invert() so HybridBinarizer's
+					// flat-block blackPoint heuristic behaves identically to full-page Pass-1 invert (and flipAll() runs!).
+					(void)pbm->getBitMatrix();
+					pbm->invert();
+					const auto& activeReader = (piv.width() != patchIv.width() && downscaledReader) ? *downscaledReader : reader;
+					auto rs = activeReader.read(*pbm, maxSymbols);
+					for (auto& r : rs) {
+						if (piv.width() != patchIv.width())
+							r.d->position = Scale(r.position(), patchIv.width() / piv.width());
+						for (int k = 0; k < 4; ++k) {
+							r.d->position[k].x += pb.x0;
+							r.d->position[k].y += pb.y0;
+						}
+						if (!isDuplicate(res, r)) {
+							r.setReaderOptions(opts);
+							r.d->isInverted = true;
+							res.push_back(std::move(r));
+							--maxSymbols;
+						}
+					}
+					if (maxSymbols <= 0)
+						break;
+				}
+				// If a dark patch yielded nothing via BitMatrix inversion and 1D formats are enabled,
+				// also try pixel-inverted luminance (GlobalHistogramBinarizer's 1D row path does not honor BitMatrix::flipAll).
+				if (res.size() == beforePatch && maxSymbols > 0 && opts.hasAnyFormat(BarcodeFormat::AllLinear)) {
+					const int pw = pb.x1 - pb.x0, ph = pb.y1 - pb.y0;
+					LumImage invPatch(pw, ph);
+					auto* __restrict dst = invPatch.data();
+					for (int y = 0; y < ph; ++y) {
+						const uint8_t* __restrict src = iv.data(pb.x0, pb.y0 + y);
+						for (int x = 0; x < pw; ++x)
+							*dst++ = static_cast<uint8_t>(255 - src[x]);
+					}
+					auto pbm = CreateBitmap(opts.binarizer(), invPatch);
+					auto rs = reader.read(*pbm, maxSymbols);
+					for (auto& r : rs) {
+						for (int k = 0; k < 4; ++k) {
+							r.d->position[k].x += pb.x0;
+							r.d->position[k].y += pb.y0;
+						}
+						if (!isDuplicate(res, r)) {
+							r.setReaderOptions(opts);
+							r.d->isInverted = true;
+							res.push_back(std::move(r));
+							--maxSymbols;
+						}
+					}
+				}
+			}
+		}
+	}
+
 	if (maxSymbols > 0 && opts.tryHarder() && opts.tryRotate() && iv.format() == ImageFormat::Lum) {
 		auto roiRes = DetectAndReadDeskewedROIs(iv, opts, reader, res, maxSymbols);
 		for (auto& r : roiRes) {

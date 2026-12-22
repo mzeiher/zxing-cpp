@@ -700,3 +700,112 @@ TEST(BarcodeLocalizerTest, SmallLowResDataMatrix_Tilted150Dpi)
 	EXPECT_EQ(res[0].format(), BarcodeFormat::DataMatrix);
 	EXPECT_EQ(res[0].text(), payload);
 }
+
+TEST(BarcodeLocalizerTest, Inverted2DStickers_SmallDarkMargin_OnBrightA4)
+{
+	// Regression for dark-patch Pass-1 invert on large bright A4 pages:
+	// 2D codes with tight 2-4 module dark margins must decode just like full-page invert.
+	struct Case {
+		BarcodeFormat fmt;
+		int pageW, pageH, dpi;
+		double modMm;
+		int marginMods;
+	};
+	const Case cases[] = {
+		{BarcodeFormat::DataMatrix, 2480, 3508, 300, 0.60, 2}, // exact failing example #1
+		{BarcodeFormat::Aztec, 1240, 1754, 150, 0.60, 4},      // exact failing example #2
+		{BarcodeFormat::Aztec, 1240, 1754, 150, 0.35, 2},      // even tighter 2-mod margin at 150 dpi
+	};
+	const std::string payload = "INV-2D-MARGIN-TEST";
+	for (const auto& tc : cases) {
+		MultiFormatWriter writer(tc.fmt);
+		writer.setMargin(0);
+		auto bm = writer.encode(std::wstring(payload.begin(), payload.end()), 0, 0);
+		const double modPx = tc.modMm * tc.dpi / 25.4;
+		const double coreW = bm.width() * modPx;
+		const double coreH = bm.height() * modPx;
+		const double pad = tc.marginMods * modPx;
+		const int sw = static_cast<int>(std::ceil(coreW + 2.0 * pad));
+		const int sh = static_cast<int>(std::ceil(coreH + 2.0 * pad));
+
+		std::vector<uint8_t> page(static_cast<size_t>(tc.pageW) * tc.pageH, 245);
+		const int ox = (tc.pageW - sw) / 2;
+		const int oy = (tc.pageH - sh) / 2;
+		for (int y = 0; y < sh; ++y) {
+			for (int x = 0; x < sw; ++x) {
+				const double u = x - pad, v = y - pad;
+				bool whiteMod = false;
+				if (u >= 0.0 && u < coreW && v >= 0.0 && v < coreH) {
+					int mx = std::clamp(static_cast<int>(u / modPx), 0, bm.width() - 1);
+					int my = std::clamp(static_cast<int>(v / modPx), 0, bm.height() - 1);
+					whiteMod = bm.get(mx, my);
+				}
+				page[static_cast<size_t>(oy + y) * tc.pageW + (ox + x)] = whiteMod ? 245 : 15;
+			}
+		}
+
+		auto res = ReadBarcodes({page.data(), tc.pageW, tc.pageH, ImageFormat::Lum}, DefaultDocOptions());
+		ASSERT_EQ(res.size(), 1u) << "Failed inverted 2D sticker: " << ToString(tc.fmt) << " dpi=" << tc.dpi
+								  << " mod=" << tc.modMm << "mm margin=" << tc.marginMods;
+		EXPECT_EQ(res[0].format(), tc.fmt);
+		EXPECT_EQ(res[0].text(), payload);
+		EXPECT_TRUE(res[0].isInverted());
+	}
+}
+
+TEST(BarcodeLocalizerTest, Inverted1DSticker_10ModuleMargin_TiltedAndUpright)
+{
+	// Regression for IsLikelyInvertedSticker: 1D stickers with a 10-module dark margin
+	// (where the inner 66% crop is nearly all bars at ~50% dark) must still invert and decode.
+	const int W = 1654, H = 2339; // 200 dpi A4
+	const double modPx = 0.42 * 200.0 / 25.4;
+	const double barH = 10.0 * 200.0 / 25.4;
+	const std::string payload = "PS26-7477";
+
+	struct Case {
+		BarcodeFormat fmt;
+		double angleDeg;
+	};
+	const Case cases[] = {
+		{BarcodeFormat::Code128, 0.0},
+		{BarcodeFormat::Code128, 25.0},
+		{BarcodeFormat::Code128, 45.0},
+		{BarcodeFormat::Code128, 90.0},
+		{BarcodeFormat::Code39, 30.0},
+	};
+	for (const auto& tc : cases) {
+		MultiFormatWriter writer(tc.fmt);
+		writer.setMargin(0);
+		auto bm = writer.encode(std::wstring(payload.begin(), payload.end()), 0, 1);
+		const double coreW = bm.width() * modPx;
+		const double pad = 10.0 * modPx;
+		const double sw = coreW + 2.0 * pad;
+		const double sh = barH + 2.0 * pad;
+
+		std::vector<uint8_t> page(static_cast<size_t>(W) * H, 245);
+		const double rad = tc.angleDeg * 3.14159265358979323846 / 180.0;
+		const double ca = std::cos(rad), sa = std::sin(rad);
+		const double cx = W * 0.5, cy = H * 0.5;
+		const int diag = static_cast<int>(std::ceil(std::hypot(sw, sh))) / 2 + 6;
+		for (int y = std::max(0, int(cy) - diag); y < std::min(H, int(cy) + diag); ++y) {
+			for (int x = std::max(0, int(cx) - diag); x < std::min(W, int(cx) + diag); ++x) {
+				double dx = x - cx, dy = y - cy;
+				double sx = dx * ca + dy * sa + sw * 0.5;
+				double sy = -dx * sa + dy * ca + sh * 0.5;
+				if (sx >= 0.0 && sy >= 0.0 && sx < sw && sy < sh) {
+					double u = sx - pad, v = sy - pad;
+					bool whiteBar = false;
+					if (u >= 0.0 && u < coreW && v >= 0.0 && v < barH)
+						whiteBar = bm.get(std::clamp(static_cast<int>(u / modPx), 0, bm.width() - 1), 0);
+					page[static_cast<size_t>(y) * W + x] = whiteBar ? 245 : 15;
+				}
+			}
+		}
+
+		auto res = ReadBarcodes({page.data(), W, H, ImageFormat::Lum}, DefaultDocOptions());
+		ASSERT_EQ(res.size(), 1u) << "Failed inverted 1D sticker: " << ToString(tc.fmt) << " angle=" << tc.angleDeg;
+		EXPECT_EQ(res[0].format(), tc.fmt);
+		EXPECT_EQ(res[0].text(), payload);
+		EXPECT_TRUE(res[0].isInverted());
+	}
+}
