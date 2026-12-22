@@ -584,5 +584,15 @@ int CodewordDecoder::GetCodeword(const std::array<int, 6>& ne2ep)
 	return -1;
 }
 
+std::span<const uint16_t> CodewordDecoder::SymbolTable()
+{
+	return SYMBOL_TABLE;
+}
+
+std::span<const uint16_t> CodewordDecoder::CodewordTable()
+{
+	return CODEWORD_TABLE;
+}
+
 } // Pdf417
 } // ZXing

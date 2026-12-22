@@ -331,6 +331,28 @@ Barcodes ReadBarcodes(const ImageView& _iv, const ReaderOptions& opts)
 		});
 	};
 
+	// On large bright-background document pages where the polarity-invariant ROI localizer will run,
+	// skip redundant full-page inverted Pass-1 scans (~30-40% decode speedup); dark-background stickers
+	// on white pages are detected by FindBarcodeROIs (Scharr tensor is polarity-invariant) and decoded
+	// via ROI-level inversion! Keep full-page invert for small crops, dark pages, or when ROI is off.
+	const bool willRunRoiLocalizer = opts.tryHarder() && opts.tryRotate() && iv.format() == ImageFormat::Lum;
+	bool skipFullPageInvert = false;
+	if (opts.tryInvert() && willRunRoiLocalizer && std::max(iv.width(), iv.height()) > 900) {
+		int64_t lumSum = 0;
+		int lumCnt = 0;
+		const int sy = std::max(1, iv.height() / 32);
+		const int sx = std::max(1, iv.width() / 32);
+		for (int y = sy / 2; y < iv.height(); y += sy) {
+			const uint8_t* row = iv.data(0, y);
+			for (int x = sx / 2; x < iv.width(); x += sx) {
+				lumSum += row[x];
+				++lumCnt;
+			}
+		}
+		if (lumCnt > 0 && lumSum >= int64_t(lumCnt) * 145)
+			skipFullPageInvert = true;
+	}
+
 	Barcodes res;
 	int maxSymbols = opts.maxNumberOfSymbols() ? opts.maxNumberOfSymbols() : INT_MAX;
 	for (auto&& iv : pyramid.layers) {
@@ -349,7 +371,8 @@ Barcodes ReadBarcodes(const ImageView& _iv, const ReaderOptions& opts)
 
 			// TODO: check if closing after invert would be beneficial
 			const auto& activeReader = (iv.width() != _iv.width() && downscaledReader) ? *downscaledReader : reader;
-			for (int invert = 0; invert <= static_cast<int>(opts.tryInvert() && !close); ++invert) {
+			const bool doInvert = opts.tryInvert() && !close && !skipFullPageInvert;
+			for (int invert = 0; invert <= static_cast<int>(doInvert); ++invert) {
 				if (invert)
 					bitmap->invert();
 				auto rs = (close ? *closedReader : activeReader).read(*bitmap, maxSymbols);

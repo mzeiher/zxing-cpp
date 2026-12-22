@@ -563,3 +563,140 @@ TEST(BarcodeLocalizerTest, Tilted45Deg1D_WithAdjacentBlackFormLine)
 		EXPECT_EQ(res[0].text(), "A46059-26");
 	}
 }
+
+TEST(BarcodeLocalizerTest, InvertedBarcodeSticker_OnLargeWhiteA4Page)
+{
+	// Verifies Change #2: skipping redundant full-page inverted Pass 1 on large bright pages
+	// still decodes inverted white-on-black 1D and 2D stickers via BarcodeLocalizer!
+	const int W = 1200, H = 1600;
+	std::vector<uint8_t> page(static_cast<size_t>(W) * H, 245);
+
+	// 1. Inverted Code 128 sticker (white bars on black sticker)
+	{
+		MultiFormatWriter w128(BarcodeFormat::Code128);
+		w128.setMargin(0);
+		auto bm = w128.encode(L"INV-STICKER-128", 0, 1);
+		const int modPx = 3, barH = 54, padX = 24, padY = 18;
+		const int sw = bm.width() * modPx + 2 * padX;
+		const int sh = barH + 2 * padY;
+		const int ox = 220, oy = 320;
+		for (int y = 0; y < sh; ++y)
+			for (int x = 0; x < sw; ++x)
+				page[static_cast<size_t>(oy + y) * W + (ox + x)] = 15;
+		for (int y = 0; y < barH; ++y)
+			for (int x = 0; x < bm.width(); ++x)
+				if (bm.get(x, 0))
+					for (int dx = 0; dx < modPx; ++dx)
+						page[static_cast<size_t>(oy + padY + y) * W + (ox + padX + x * modPx + dx)] = 245;
+	}
+
+	// 2. Inverted QR sticker (white modules on black sticker)
+	{
+		MultiFormatWriter wqr(BarcodeFormat::QRCode);
+		wqr.setMargin(0).setEccLevel(4);
+		auto bm = wqr.encode(L"INV-QR-PAYLOAD-99", 0, 0);
+		const int modPx = 5, pad = 20;
+		const int sw = bm.width() * modPx + 2 * pad;
+		const int sh = bm.height() * modPx + 2 * pad;
+		const int ox = 700, oy = 820;
+		for (int y = 0; y < sh; ++y)
+			for (int x = 0; x < sw; ++x)
+				page[static_cast<size_t>(oy + y) * W + (ox + x)] = 15;
+		for (int y = 0; y < bm.height(); ++y)
+			for (int x = 0; x < bm.width(); ++x)
+				if (bm.get(x, y))
+					for (int dy = 0; dy < modPx; ++dy)
+						for (int dx = 0; dx < modPx; ++dx)
+							page[static_cast<size_t>(oy + pad + y * modPx + dy) * W + (ox + pad + x * modPx + dx)] = 245;
+	}
+
+	auto res = ReadBarcodes({page.data(), W, H, ImageFormat::Lum}, DefaultDocOptions());
+	bool got128 = false, gotQr = false;
+	for (const auto& r : res) {
+		if (r.format() == BarcodeFormat::Code128 && r.text() == "INV-STICKER-128")
+			got128 = true;
+		if (r.format() == BarcodeFormat::QRCode && r.text() == "INV-QR-PAYLOAD-99")
+			gotQr = true;
+	}
+	EXPECT_TRUE(got128) << "Inverted Code 128 sticker missed on large bright A4 page";
+	EXPECT_TRUE(gotQr) << "Inverted QR sticker missed on large bright A4 page";
+}
+
+TEST(BarcodeLocalizerTest, PDF417MatchedFilter_RecoversWarpedAndObstructedLowRes)
+{
+	// Exercises Change #3: low-resolution (1.5 px/mod) PDF417 with wave warp + diagonal pen obstruction.
+	const std::string payload = "REQ-99887766|PDF417-MATCHED-FILTER-WARP-AND-PEN-TEST-2026";
+	MultiFormatWriter writer(BarcodeFormat::PDF417);
+	writer.setMargin(0).setEccLevel(4);
+	auto bm = writer.encode(std::wstring(payload.begin(), payload.end()), 0, 0);
+
+	// Render at 3x (3 px/mod, 9 px/row), apply smooth wave warp + diagonal pen stroke, then downsample 2x -> 1.5 px/mod
+	int bw = 0, bh = 0;
+	auto hi = RenderBitMatrixGray(bm, 3, 9, 36, 36, bw, bh);
+	std::vector<uint8_t> warped(static_cast<size_t>(bw) * bh, 245);
+	for (int y = 0; y < bh; ++y) {
+		for (int x = 0; x < bw; ++x) {
+			float sx = x + 2.2f * std::sin(2.0f * 3.14159f * float(y) / float(bh));
+			float sy = y + 3.0f * std::sin(2.0f * 3.14159f * float(x) / float(bw));
+			int ix = std::clamp(static_cast<int>(std::lround(sx)), 0, bw - 1);
+			int iy = std::clamp(static_cast<int>(std::lround(sy)), 0, bh - 1);
+			warped[static_cast<size_t>(y) * bw + x] = hi[static_cast<size_t>(iy) * bw + ix];
+		}
+	}
+	// Draw a diagonal pen stroke across the middle of the PDF417
+	for (int t = 0; t < bh; ++t) {
+		int px = (bw * 3) / 10 + (t * bw) / (bh * 3);
+		for (int dx = -2; dx <= 2; ++dx)
+			if (px + dx >= 0 && px + dx < bw)
+				warped[static_cast<size_t>(t) * bw + (px + dx)] = 15;
+	}
+	const int lw = bw / 2, lh = bh / 2;
+	std::vector<uint8_t> lo(static_cast<size_t>(lw) * lh, 245);
+	for (int y = 0; y < lh; ++y)
+		for (int x = 0; x < lw; ++x) {
+			int sum = warped[static_cast<size_t>(2 * y) * bw + 2 * x] + warped[static_cast<size_t>(2 * y) * bw + 2 * x + 1] +
+					  warped[static_cast<size_t>(2 * y + 1) * bw + 2 * x] + warped[static_cast<size_t>(2 * y + 1) * bw + 2 * x + 1];
+			lo[static_cast<size_t>(y) * lw + x] = static_cast<uint8_t>((sum + 2) / 4);
+		}
+	// Place onto a larger canvas so DetectAndReadDeskewedROIs runs
+	const int cw = lw + 200, ch = lh + 200;
+	std::vector<uint8_t> canvas(static_cast<size_t>(cw) * ch, 245);
+	for (int y = 0; y < lh; ++y)
+		std::copy_n(lo.data() + static_cast<size_t>(y) * lw, lw, canvas.data() + static_cast<size_t>(y + 100) * cw + 100);
+
+	auto res = ReadBarcodes({canvas.data(), cw, ch, ImageFormat::Lum}, DefaultDocOptions());
+	ASSERT_EQ(res.size(), 1u);
+	EXPECT_EQ(res[0].format(), BarcodeFormat::PDF417);
+	EXPECT_EQ(res[0].text(), payload);
+}
+
+TEST(BarcodeLocalizerTest, SmallLowResDataMatrix_Tilted150Dpi)
+{
+	// Exercises Change #4: tiny ~34x34 px Data Matrix at 45 deg on a 1240x1754 A4 page with surrounding text clutter.
+	const std::string payload = "DM-150DPI-TEST-26";
+	MultiFormatWriter writer(BarcodeFormat::DataMatrix);
+	writer.setMargin(0);
+	auto bm = writer.encode(std::wstring(payload.begin(), payload.end()), 0, 0);
+
+	// Render at 4x, rotate 45 deg, then downsample 2x -> ~2 px/module (~36x36 px total)
+	int bw = 0, bh = 0;
+	auto hi = RenderBitMatrixGray(bm, 4, 4, 24, 24, bw, bh);
+	const int diag = static_cast<int>(std::ceil(std::hypot(bw, bh))) + 24;
+	auto rotHi = RotateIntoCanvas(hi.data(), bw, bh, 45.0, diag, diag);
+	const int lw = diag / 2, lh = diag / 2;
+
+	const int W = 1240, H = 1754;
+	std::vector<uint8_t> page(static_cast<size_t>(W) * H, 245);
+	const int ox = 560, oy = 660;
+	for (int y = 0; y < lh; ++y)
+		for (int x = 0; x < lw; ++x) {
+			int sum = rotHi[static_cast<size_t>(2 * y) * diag + 2 * x] + rotHi[static_cast<size_t>(2 * y) * diag + 2 * x + 1] +
+					  rotHi[static_cast<size_t>(2 * y + 1) * diag + 2 * x] + rotHi[static_cast<size_t>(2 * y + 1) * diag + 2 * x + 1];
+			page[static_cast<size_t>(oy + y) * W + (ox + x)] = static_cast<uint8_t>((sum + 2) / 4);
+		}
+
+	auto res = ReadBarcodes({page.data(), W, H, ImageFormat::Lum}, DefaultDocOptions());
+	ASSERT_EQ(res.size(), 1u);
+	EXPECT_EQ(res[0].format(), BarcodeFormat::DataMatrix);
+	EXPECT_EQ(res[0].text(), payload);
+}

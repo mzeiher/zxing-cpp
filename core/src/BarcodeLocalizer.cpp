@@ -18,6 +18,13 @@
 #ifdef ZXING_ENABLE_1D
 #include "oned/ODCode128Patterns.h"
 #endif
+#ifdef ZXING_ENABLE_PDF417
+#include "DecoderResult.h"
+#include "DetectorResult.h"
+#include "ReedSolomon.h"
+#include "pdf417/PDFCodewordDecoder.h"
+#include "pdf417/PDFDecoder.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -42,6 +49,7 @@ struct ROICandidate
 	float score = 0;
 	bool isAnisotropic = false;
 	bool isStacked = false;             // dense rectangular PDF417 candidate (lower gx/gy ratio than 1D)
+	bool isSmall2DPeak = false;         // compact high-energy 2D checkerboard peak (small low-DPI Data Matrix)
 };
 
 static inline uint8_t SampleBilinear(const ImageView& iv, float fx, float fy, uint8_t border = 240)
@@ -60,7 +68,7 @@ static inline uint8_t SampleBilinear(const ImageView& iv, float fx, float fy, ui
 }
 
 // Structure-tensor block analysis directly on full-res image (strided sampling avoids box-blur aliasing of 2-3px bars!)
-static std::vector<ROICandidate> FindBarcodeROIs(const ImageView& iv)
+static std::vector<ROICandidate> FindBarcodeROIs(const ImageView& iv, const Barcodes& existing)
 {
 	const int w = iv.width();
 	const int h = iv.height();
@@ -85,6 +93,7 @@ static std::vector<ROICandidate> FindBarcodeROIs(const ImageView& iv)
 		float energy = 0;
 		float oscillation = 0;
 		float angle = 0;
+		float darkFrac = 0;
 		uint8_t kind = 0; // 0 = bg, 1 = anisotropic (1D/PDF417), 2 = isotropic/dense (2D/PDF417 interior)
 	};
 
@@ -102,6 +111,7 @@ static std::vector<ROICandidate> FindBarcodeROIs(const ImageView& iv)
 			float sumGx = 0, sumGy = 0, sumAbs = 0;
 			int edgePx = 0;
 			int totalPx = 0;
+			int sumLum = 0;
 			uint8_t minV = 255, maxV = 0;
 
 			for (int y = y0; y < y1; y += step) {
@@ -112,6 +122,7 @@ static std::vector<ROICandidate> FindBarcodeROIs(const ImageView& iv)
 					const uint8_t v = rc[x];
 					if (v < minV) minV = v;
 					if (v > maxV) maxV = v;
+					sumLum += v;
 					// Isotropic 3x3 Scharr gradient (eliminates 4-9 deg angular bias at 15/30/60 deg!)
 					const int xm = x - gradStep, xp = x + gradStep;
 					const float gx = (3 * (int(rm[xp]) - int(rm[xm])) + 10 * (int(rc[xp]) - int(rc[xm])) +
@@ -160,6 +171,7 @@ static std::vector<ROICandidate> FindBarcodeROIs(const ImageView& iv)
 			cell.energy = avgEnergy;
 			cell.oscillation = oscillation;
 			cell.angle = 0.5f * std::atan2(2.0f * jxy, diff); // in [-pi/2, pi/2]
+			cell.darkFrac = float(int(maxV) * totalPx - sumLum) / float(std::max(1, (int(maxV) - int(minV)) * totalPx));
 
 			const int minIsoEdgePct = (maxDim >= 2600) ? 30 : 40;
 			if (coherence >= 0.56f && edgePx >= totalPx * 22 / 100) {
@@ -467,8 +479,10 @@ static std::vector<ROICandidate> FindBarcodeROIs(const ImageView& iv)
 				if (widthU * heightV > pageArea * 0.45f)
 					continue;
 
-				const float padU = isStacked ? std::max(64.0f, widthU * 0.24f) : std::max(28.0f, widthU * 0.18f);
-				const float padV = isStacked ? std::max(36.0f, heightV * 0.28f) : std::max(28.0f, heightV * 0.18f);
+				const float padU = isStacked ? std::max(64.0f, widthU * 0.24f)
+											 : (widthU <= 84.0f ? std::max(36.0f, widthU * 0.45f) : std::max(28.0f, widthU * 0.18f));
+				const float padV = isStacked ? std::max(36.0f, heightV * 0.28f)
+											 : (heightV <= 84.0f ? std::max(36.0f, heightV * 0.45f) : std::max(28.0f, heightV * 0.18f));
 				const float midU = 0.5f * (minU + maxU);
 				const float midV = 0.5f * (minV + maxV);
 
@@ -483,7 +497,8 @@ static std::vector<ROICandidate> FindBarcodeROIs(const ImageView& iv)
 				cand.coherence = compCoherence;
 				cand.isAnisotropic = isStacked;
 				cand.isStacked = isStacked;
-				cand.score = static_cast<float>(sumEnergy / nCells) * std::sqrt(float(nCells)) *
+				const float sizeBoost = isStacked ? std::sqrt(float(nCells)) : std::min(std::sqrt(float(nCells)), 5.0f);
+				cand.score = static_cast<float>(sumEnergy / nCells) * sizeBoost *
 							 (isStacked ? (1.2f + compCoherence) : 1.0f);
 
 				if (isStacked)
@@ -508,6 +523,128 @@ static std::vector<ROICandidate> FindBarcodeROIs(const ImageView& iv)
 		stackedCands.resize(MAX_STACKED);
 	if (isoCands.size() > MAX_ISO)
 		isoCands.resize(MAX_ISO);
+
+	// Pass C: High-energy compact 2D checkerboard peak detector (recovers tiny 150-200 dpi Data Matrix symbols
+	// that are only 2-3 cells wide or sit inside noisy backgrounds / adjacent to form lines where Pass B merges or drops them).
+	{
+		std::vector<float> cellEnergies;
+		cellEnergies.reserve(cells.size() / 4);
+		for (size_t i = 0; i < cells.size(); i += 4)
+			cellEnergies.push_back(cells[i].energy);
+		float bgEnergy = 0.0f;
+		if (!cellEnergies.empty()) {
+			std::nth_element(cellEnergies.begin(), cellEnergies.begin() + cellEnergies.size() / 2, cellEnergies.end());
+			bgEnergy = cellEnergies[cellEnergies.size() / 2];
+		}
+		const float minPeakE = std::max(8500.0f, bgEnergy * 2.8f);
+
+		const float minDark = (maxDim <= 2400) ? 0.30f : 0.36f;
+		auto peakScore = [&](const Cell& c) -> float {
+			if (c.kind != 2 || c.energy < minPeakE || c.oscillation < 0.80f || c.coherence > 0.46f)
+				return 0.0f;
+			if (c.darkFrac < minDark || c.darkFrac > 0.70f)
+				return 0.0f;
+			return c.energy * std::max(0.20f, 1.0f - std::abs(c.darkFrac - 0.50f) * 2.0f);
+		};
+
+		struct Peak2D { int cx, cy; float score; };
+		std::vector<Peak2D> peaks;
+		for (int cy = 1; cy < ch - 1; ++cy) {
+			for (int cx = 1; cx < cw - 1; ++cx) {
+				const auto& c = cells[static_cast<size_t>(cy) * cw + cx];
+				const float sc = peakScore(c);
+				if (sc <= 0.0f)
+					continue;
+				// Require local maximum in 5x5 cell window and compact support (rejects large PDF417s / dense tables)
+				bool isMax = true;
+				int dense5x5 = 0;
+				const float nbrE = minPeakE * 0.45f;
+				for (int dy = -2; dy <= 2 && isMax; ++dy) {
+					const int ny = cy + dy;
+					if (ny < 0 || ny >= ch) continue;
+					for (int dx = -2; dx <= 2; ++dx) {
+						const int nx = cx + dx;
+						if (nx < 0 || nx >= cw) continue;
+						const auto& nb = cells[static_cast<size_t>(ny) * cw + nx];
+						if (nb.energy >= nbrE && nb.darkFrac >= 0.26f)
+							++dense5x5;
+						if (dx == 0 && dy == 0) continue;
+						const float nbSc = peakScore(nb);
+						if (nbSc > sc || (nbSc == sc && (ny * cw + nx) < (cy * cw + cx))) {
+							isMax = false;
+							break;
+						}
+					}
+				}
+				if (isMax && dense5x5 <= 14)
+					peaks.push_back({cx, cy, sc});
+			}
+		}
+		std::sort(peaks.begin(), peaks.end(), [](const Peak2D& a, const Peak2D& b) { return a.score > b.score; });
+
+		const float peakHalf = std::clamp(float(maxDim) / 28.0f, 56.0f, 108.0f);
+		int addedPeaks = 0;
+		for (const auto& pk : peaks) {
+			if (addedPeaks >= 3)
+				break;
+			// Energy-weighted centroid in 3x3 cell patch around the peak
+			double sw = 0.0, sx = 0.0, sy = 0.0;
+			for (int dy = -1; dy <= 1; ++dy) {
+				for (int dx = -1; dx <= 1; ++dx) {
+					const auto& nb = cells[static_cast<size_t>(pk.cy + dy) * cw + (pk.cx + dx)];
+					if (nb.energy >= minPeakE * 0.45f && nb.coherence <= 0.56f) {
+						sw += nb.energy;
+						sx += nb.energy * ((pk.cx + dx) + 0.5f) * cellSizeFull;
+						sy += nb.energy * ((pk.cy + dy) + 0.5f) * cellSizeFull;
+					}
+				}
+			}
+			const float px = (sw > 0.0) ? float(sx / sw) : ((pk.cx + 0.5f) * cellSizeFull);
+			const float py = (sw > 0.0) ? float(sy / sw) : ((pk.cy + 0.5f) * cellSizeFull);
+
+			// Skip peaks already inside any Pass-1 decoded barcode BEFORE consuming a peak slot!
+			bool coveredByExisting = false;
+			for (const auto& b : existing) {
+				const auto& p = b.position();
+				int minX = std::min({p[0].x, p[1].x, p[2].x, p[3].x}) - 16;
+				int maxX = std::max({p[0].x, p[1].x, p[2].x, p[3].x}) + 16;
+				int minY = std::min({p[0].y, p[1].y, p[2].y, p[3].y}) - 16;
+				int maxY = std::max({p[0].y, p[1].y, p[2].y, p[3].y}) + 16;
+				if (px >= minX && px <= maxX && py >= minY && py <= maxY) {
+					coveredByExisting = true;
+					break;
+				}
+			}
+			if (coveredByExisting)
+				continue;
+
+			bool coveredByIso = false;
+			for (const auto& ex : isoCands) {
+				if (std::abs(px - ex.cx) <= ex.halfU * 0.85f && std::abs(py - ex.cy) <= ex.halfV * 0.85f) {
+					coveredByIso = true;
+					break;
+				}
+			}
+			if (coveredByIso)
+				continue;
+
+			ROICandidate cand;
+			cand.cx = px;
+			cand.cy = py;
+			cand.coreHalfU = peakHalf * 0.45f;
+			cand.coreHalfV = peakHalf * 0.45f;
+			cand.halfU = peakHalf;
+			cand.halfV = peakHalf;
+			cand.angleRad = 0.0f;
+			cand.coherence = cells[static_cast<size_t>(pk.cy) * cw + pk.cx].coherence;
+			cand.isAnisotropic = false;
+			cand.isStacked = false;
+			cand.isSmall2DPeak = true;
+			cand.score = pk.score;
+			isoCands.push_back(cand);
+			++addedPeaks;
+		}
+	}
 
 	std::vector<ROICandidate> out;
 	out.reserve(anisoCands.size() + stackedCands.size() + isoCands.size());
@@ -1226,6 +1363,22 @@ static Image Upscale2xROI(const ImageView& src)
 	return dst;
 }
 
+static Image Upscale3xROI(const ImageView& src)
+{
+	const int w = src.width();
+	const int h = src.height();
+	Image dst(w * 3, h * 3, ImageFormat::Lum);
+	auto* out = const_cast<uint8_t*>(dst.data());
+	for (int y = 0; y < h * 3; ++y) {
+		const float fy = (y + 0.5f) / 3.0f - 0.5f;
+		for (int x = 0; x < w * 3; ++x) {
+			const float fx = (x + 0.5f) / 3.0f - 0.5f;
+			out[y * (w * 3) + x] = SampleBilinear(src, std::clamp(fx, 0.0f, float(w - 1)), std::clamp(fy, 0.0f, float(h - 1)));
+		}
+	}
+	return dst;
+}
+
 static Image Downscale2xROI(const ImageView& src)
 {
 	const int dw = src.width() / 2;
@@ -1303,8 +1456,9 @@ static bool IsLikelyInvertedSticker(const ImageView& crop, uint8_t outerBorderLu
 	if (w < 24 || h < 24)
 		return outerBorderLum < 100;
 	int dark = 0, total = 0;
-	const int x0 = w / 10, x1 = w - w / 10;
-	const int y0 = h / 10, y1 = h - h / 10;
+	// Sample inner 66% to avoid white page padding around a dark sticker
+	const int x0 = w / 6, x1 = w - w / 6;
+	const int y0 = h / 6, y1 = h - h / 6;
 	for (int y = y0; y < y1; y += 2) {
 		const uint8_t* r = crop.data(0, y);
 		for (int x = x0; x < x1; x += 2) {
@@ -1316,7 +1470,7 @@ static bool IsLikelyInvertedSticker(const ImageView& crop, uint8_t outerBorderLu
 	if (total == 0)
 		return false;
 	const int darkPct = (dark * 100) / total;
-	return (outerBorderLum < 100 && darkPct >= 45) || darkPct >= 58;
+	return (outerBorderLum < 100 && darkPct >= 45) || darkPct >= 56;
 }
 
 #ifdef ZXING_ENABLE_1D
@@ -1925,6 +2079,1238 @@ static Barcodes DecodeCode128MatchedFilterROI(const ImageView& src, int minLineC
 }
 #endif
 
+#ifdef ZXING_ENABLE_PDF417
+// Zero-threshold grayscale grid-locked PSF matched-filter + erasure-aware GF(929) Reed-Solomon PDF417 fallback.
+// Recovers low-DPI (150 dpi / fax200), blurred, warped, sheared, and pen/stamp-obstructed PDF417 symbols where
+// binary run-length slicing (PDFDetector/PDFScanningDecoder) loses thin bars or guard rows.
+struct PDF417PSFTemplates
+{
+	std::array<std::array<std::array<float, 17>, 929>, 3> c17{};
+	std::array<std::array<std::array<float, 34>, 929>, 3> c34{};
+	std::array<float, 34> start34{};
+	std::array<float, 36> stop36{};
+
+	static void BuildNormalizedHalfMod(const float* rawHalf, int lenHalf, float leftPad, float rightPad, float* outHalf)
+	{
+		float mean = 0.0f;
+		for (int k = 0; k < lenHalf; ++k) {
+			const float l = (k == 0) ? leftPad : rawHalf[k - 1];
+			const float r = (k + 1 == lenHalf) ? rightPad : rawHalf[k + 1];
+			outHalf[k] = 0.25f * l + 0.50f * rawHalf[k] + 0.25f * r;
+			mean += outHalf[k];
+		}
+		mean /= float(lenHalf);
+		float norm = 0.0f;
+		for (int k = 0; k < lenHalf; ++k) {
+			outHalf[k] -= mean;
+			norm += outHalf[k] * outHalf[k];
+		}
+		const float inv = 1.0f / std::sqrt(norm + 1e-9f);
+		for (int k = 0; k < lenHalf; ++k)
+			outHalf[k] *= inv;
+	}
+
+	PDF417PSFTemplates()
+	{
+		const auto syms = Pdf417::CodewordDecoder::SymbolTable();
+		const auto cws = Pdf417::CodewordDecoder::CodewordTable();
+		for (size_t i = 0; i < syms.size(); ++i) {
+			const int cwIdx = static_cast<int>(cws[i]) - 1;
+			const int cl = cwIdx / 929;
+			const int cw = cwIdx % 929;
+			if (cl < 0 || cl >= 3 || cw < 0 || cw >= 929)
+				continue;
+			const uint32_t bits17 = static_cast<uint32_t>(syms[i]) | 0x10000u;
+			float raw34[34];
+			float raw17[17];
+			for (int m = 0; m < 17; ++m) {
+				const float v = ((bits17 >> (16 - m)) & 1u) ? -1.0f : 1.0f;
+				raw17[m] = v;
+				raw34[2 * m] = v;
+				raw34[2 * m + 1] = v;
+			}
+			// Left neighbor ends with white space (+1), right neighbor starts with black bar (-1)
+			BuildNormalizedHalfMod(raw34, 34, 1.0f, -1.0f, c34[cl][cw].data());
+			// Coarse 17-module PSF template (fast screening)
+			float mean17 = 0.0f;
+			for (int m = 0; m < 17; ++m) {
+				const float l = (m == 0) ? 1.0f : raw17[m - 1];
+				const float r = (m == 16) ? -1.0f : raw17[m + 1];
+				c17[cl][cw][m] = 0.15f * l + 0.70f * raw17[m] + 0.15f * r;
+				mean17 += c17[cl][cw][m];
+			}
+			mean17 /= 17.0f;
+			float n17 = 0.0f;
+			for (int m = 0; m < 17; ++m) {
+				c17[cl][cw][m] -= mean17;
+				n17 += c17[cl][cw][m] * c17[cl][cw][m];
+			}
+			const float inv17 = 1.0f / std::sqrt(n17 + 1e-9f);
+			for (int m = 0; m < 17; ++m)
+				c17[cl][cw][m] *= inv17;
+		}
+		// Start pattern: 8B 1W 1B 1W 1B 1W 1B 3W (17 modules)
+		{
+			constexpr int pat[8] = {8, 1, 1, 1, 1, 1, 1, 3};
+			float raw[34];
+			int pos = 0;
+			for (int j = 0; j < 8; ++j) {
+				const float v = (j % 2 == 0) ? -1.0f : 1.0f;
+				for (int k = 0; k < pat[j] * 2; ++k)
+					raw[pos++] = v;
+			}
+			BuildNormalizedHalfMod(raw, 34, 1.0f, -1.0f, start34.data());
+		}
+		// Stop pattern: 7B 1W 1B 3W 1B 1W 1B 2W 1B (18 modules)
+		{
+			constexpr int pat[9] = {7, 1, 1, 3, 1, 1, 1, 2, 1};
+			float raw[36];
+			int pos = 0;
+			for (int j = 0; j < 9; ++j) {
+				const float v = (j % 2 == 0) ? -1.0f : 1.0f;
+				for (int k = 0; k < pat[j] * 2; ++k)
+					raw[pos++] = v;
+			}
+			BuildNormalizedHalfMod(raw, 36, 1.0f, 1.0f, stop36.data());
+		}
+	}
+};
+
+static bool DecodePDF417MatchedFilterOneDir(const ImageView& src, const PDF417PSFTemplates& tpl, BarcodeData& outData,
+											bool& outStrongRightSideUp, bool& outSawWideBar)
+{
+	outStrongRightSideUp = false;
+	outSawWideBar = false;
+	const int w = src.width(), h = src.height();
+	if (w < 110 || h < 24 || w > h * 16)
+		return false;
+
+	// 1. Find active vertical barcode span [yTop, yBot]
+	std::vector<float> rowG(h, 0.0f);
+	float maxRowG = 0.0f;
+	for (int y = 0; y < h; ++y) {
+		const uint8_t* r = src.data(0, y);
+		int64_t g = 0;
+		for (int x = 1; x < w - 1; ++x)
+			g += std::abs(int(r[x + 1]) - int(r[x - 1]));
+		rowG[y] = float(g) / float(w);
+		if (rowG[y] > maxRowG)
+			maxRowG = rowG[y];
+	}
+	if (maxRowG < 6.0f)
+		return false;
+
+	const float rowThr = maxRowG * 0.30f;
+	int yTop = 0, yBot = 0, curS = -1, gap = 0;
+	for (int y = 0; y < h; ++y) {
+		if (rowG[y] >= rowThr) {
+			if (curS < 0)
+				curS = y;
+			gap = 0;
+		} else if (curS >= 0) {
+			if (++gap >= 6) {
+				int endY = y - gap + 1;
+				if (endY - curS > yBot - yTop) {
+					yTop = curS;
+					yBot = endY;
+				}
+				curS = -1;
+				gap = 0;
+			}
+		}
+	}
+	if (curS >= 0) {
+		int endY = h - gap;
+		if (endY - curS > yBot - yTop) {
+			yTop = curS;
+			yBot = endY;
+		}
+	}
+	const int spanH = yBot - yTop;
+	if (spanH < 18)
+		return false;
+
+	auto sampleProf = [](const std::vector<float>& prof, float fx) -> float {
+		const int pw = Size(prof);
+		fx = std::clamp(fx, 0.0f, float(pw - 1));
+		int ix = std::min(static_cast<int>(fx), pw - 2);
+		float t = fx - ix;
+		return prof[ix] + t * (prof[ix + 1] - prof[ix]);
+	};
+
+	auto corrTemplate = [&](const std::vector<float>& prof, float x0, float modW, const float* tVec, int lenHalf) -> float {
+		float v[36];
+		float mean = 0.0f;
+		for (int k = 0; k < lenHalf; ++k) {
+			v[k] = sampleProf(prof, x0 + (k * 0.5f + 0.25f) * modW);
+			mean += v[k];
+		}
+		mean /= float(lenHalf);
+		float norm = 0.0f, dot = 0.0f;
+		for (int k = 0; k < lenHalf; ++k) {
+			v[k] -= mean;
+			norm += v[k] * v[k];
+			dot += v[k] * tVec[k];
+		}
+		return (norm > 1e-4f) ? (dot / std::sqrt(norm)) : -1.0f;
+	};
+
+	// 2. Per-slice Start & Stop guard lock (tolerates tilt, shear, warp, and partial pen/stamp obstruction!)
+	const int nSlices = std::clamp(spanH / 16, 4, 10);
+	struct GuardHit { float y, x, m, corr; };
+	std::vector<GuardHit> startHits, stopHits;
+	startHits.reserve(nSlices);
+	stopHits.reserve(nSlices);
+
+	std::vector<float> prof(w);
+	for (int s = 0; s < nSlices; ++s) {
+		const int sy0 = yTop + (s * spanH) / nSlices;
+		const int sy1 = yTop + ((s + 1) * spanH) / nSlices;
+		const int cnt = std::max(1, sy1 - sy0);
+		for (int x = 0; x < w; ++x) {
+			int sum = 0;
+			for (int y = sy0; y < sy1; ++y)
+				sum += *src.data(x, y);
+			prof[x] = float(sum) / float(cnt);
+		}
+		float lo = 255.0f, hi = 0.0f;
+		for (int x = w / 16; x < w - w / 16; ++x) {
+			lo = std::min(lo, prof[x]);
+			hi = std::max(hi, prof[x]);
+		}
+		if (hi - lo < 30.0f)
+			continue;
+		const float mid = lo + 0.55f * (hi - lo);
+		const float sliceY = 0.5f * (sy0 + sy1);
+
+		// Find candidate wide black bar for Start (8 modules) in left 42%
+		{
+			GuardHit best{sliceY, 0, 0, 0.0f};
+			int tried = 0;
+			const int maxLX = (w * 42) / 100;
+			for (int x = 1; x < maxLX && tried < 4; ++x) {
+				if (prof[x] >= mid)
+					continue;
+				int x0 = x;
+				int brightGap = 0;
+				while (x < maxLX) {
+					if (prof[x] < mid) {
+						brightGap = 0;
+					} else if (++brightGap > 1) {
+						x -= brightGap - 1;
+						break;
+					}
+					++x;
+				}
+				const int runW = x - x0;
+				if (runW < 7 || runW > 68)
+					continue;
+				outSawWideBar = true;
+				++tried;
+				const float m0 = float(runW) / 8.0f;
+				if (m0 < 1.0f || m0 > 8.5f)
+					continue;
+				for (int ix = -2; ix <= 2; ++ix) {
+					const float cx = x0 + ix * 0.35f * m0;
+					for (int im = -2; im <= 2; ++im) {
+						const float cm = m0 * (1.0f + im * 0.05f);
+						const float sc = corrTemplate(prof, cx, cm, tpl.start34.data(), 34);
+						if (sc > best.corr)
+							best = {sliceY, cx, cm, sc};
+					}
+				}
+			}
+			if (best.corr >= 0.74f) {
+				// Fine refinement
+				const float bx = best.x, bm = best.m;
+				for (int ix = -2; ix <= 2; ++ix)
+					for (int im = -2; im <= 2; ++im) {
+						const float cx = bx + ix * 0.12f * bm;
+						const float cm = bm * (1.0f + im * 0.018f);
+						const float sc = corrTemplate(prof, cx, cm, tpl.start34.data(), 34);
+						if (sc > best.corr)
+							best = {sliceY, cx, cm, sc};
+					}
+				if (best.corr >= 0.77f)
+					startHits.push_back(best);
+			}
+		}
+
+		// Find candidate wide black bar for Stop (7 modules) in right 42%
+		{
+			GuardHit best{sliceY, 0, 0, 0.0f};
+			int tried = 0;
+			const int minRX = (w * 58) / 100;
+			for (int x = w - 2; x > minRX && tried < 4; --x) {
+				if (prof[x] >= mid)
+					continue;
+				int x1 = x;
+				int brightGap = 0;
+				while (x > minRX) {
+					if (prof[x] < mid) {
+						brightGap = 0;
+					} else if (++brightGap > 1) {
+						x += brightGap - 1;
+						break;
+					}
+					--x;
+				}
+				const int runW = x1 - x;
+				if (runW < 6 || runW > 60)
+					continue;
+				outSawWideBar = true;
+				++tried;
+				const float x0 = float(x + 1);
+				const float m0 = float(runW) / 7.0f;
+				if (m0 < 1.0f || m0 > 8.5f)
+					continue;
+				for (int ix = -2; ix <= 2; ++ix) {
+					const float cx = x0 + ix * 0.35f * m0;
+					for (int im = -2; im <= 2; ++im) {
+						const float cm = m0 * (1.0f + im * 0.05f);
+						const float sc = corrTemplate(prof, cx, cm, tpl.stop36.data(), 36);
+						if (sc > best.corr)
+							best = {sliceY, cx, cm, sc};
+					}
+				}
+			}
+			if (best.corr >= 0.72f) {
+				const float bx = best.x, bm = best.m;
+				for (int ix = -2; ix <= 2; ++ix)
+					for (int im = -2; im <= 2; ++im) {
+						const float cx = bx + ix * 0.12f * bm;
+						const float cm = bm * (1.0f + im * 0.018f);
+						const float sc = corrTemplate(prof, cx, cm, tpl.stop36.data(), 36);
+						if (sc > best.corr)
+							best = {sliceY, cx, cm, sc};
+					}
+				if (best.corr >= 0.75f)
+					stopHits.push_back(best);
+			}
+		}
+	}
+
+	if (startHits.empty() || stopHits.empty() || Size(startHits) + Size(stopHits) < 4)
+		return false;
+
+	float bestStartCorr = 0.0f, bestStopCorr = 0.0f;
+	for (const auto& g : startHits) bestStartCorr = std::max(bestStartCorr, g.corr);
+	for (const auto& g : stopHits) bestStopCorr = std::max(bestStopCorr, g.corr);
+	// Reject weak 1D/text clutter fast (< 0.05 ms) while allowing one partially damaged side if the other is crisp
+	if (std::max(bestStartCorr, bestStopCorr) < 0.82f || std::min(bestStartCorr, bestStopCorr) < 0.75f)
+		return false;
+
+	auto medianOf = [](std::vector<float> v) -> float {
+		std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+		return v[v.size() / 2];
+	};
+
+	// Robust median module width from start, stop, and combined guard detections
+	std::vector<float> msL, msR, msAll;
+	for (const auto& g : startHits) { msL.push_back(g.m); msAll.push_back(g.m); }
+	for (const auto& g : stopHits) { msR.push_back(g.m); msAll.push_back(g.m); }
+	const float modWL = medianOf(msL);
+	const float modWR = medianOf(msR);
+	float modW = medianOf(msAll);
+
+	// Fit robust Theil-Sen line (x = x0 + slope * (y - yMid)) for left codeword start & right codeword end,
+	// rejecting outlier slices damaged by pen/stamp!
+	const float yMid = 0.5f * (yTop + yBot);
+	auto fitEdge = [&](const std::vector<GuardHit>& hits, float addMods, float mRef, float& outXMid, float& outSlope,
+					   std::vector<std::pair<float, float>>& inliers) -> bool {
+		if (hits.empty())
+			return false;
+		if (hits.size() == 1) {
+			outXMid = hits[0].x + addMods * mRef;
+			outSlope = 0.0f;
+			inliers = {{hits[0].y, outXMid}};
+			return true;
+		}
+		std::vector<float> slopes;
+		for (size_t i = 0; i < hits.size(); ++i)
+			for (size_t j = i + 1; j < hits.size(); ++j)
+				if (std::abs(hits[j].y - hits[i].y) >= 4.0f) {
+					float sl = (hits[j].x - hits[i].x) / (hits[j].y - hits[i].y);
+					if (std::abs(sl) < 0.25f)
+						slopes.push_back(sl);
+				}
+		outSlope = slopes.empty() ? 0.0f : medianOf(slopes);
+		std::vector<float> xs;
+		for (const auto& g : hits)
+			xs.push_back((g.x + addMods * mRef) - outSlope * (g.y - yMid));
+		outXMid = medianOf(xs);
+		inliers.clear();
+		for (const auto& g : hits) {
+			const float gx = g.x + addMods * mRef;
+			const float pred = outXMid + outSlope * (g.y - yMid);
+			if (std::abs(gx - pred) <= std::max(3.5f, 2.0f * mRef))
+				inliers.push_back({g.y, gx});
+		}
+		return !inliers.empty();
+	};
+
+	float xCWStartMid = 0, slopeL = 0, xCWEndMid = 0, slopeR = 0;
+	std::vector<std::pair<float, float>> inliersL, inliersR;
+	if (!fitEdge(startHits, 17.0f, modWL, xCWStartMid, slopeL, inliersL) ||
+		!fitEdge(stopHits, 0.0f, modWR, xCWEndMid, slopeR, inliersR))
+		return false;
+
+	const float cwSpan = xCWEndMid - xCWStartMid;
+	if (cwSpan < 45.0f * modW)
+		return false;
+	int totalCols = static_cast<int>(std::lround(cwSpan / (17.0f * modW)));
+	if (totalCols < 3 || totalCols > 32)
+		return false;
+	modW = cwSpan / (17.0f * float(totalCols));
+
+	auto evalEdge = [](float y, float xMid, float slope, float yMidRef, const std::vector<std::pair<float, float>>& pts) -> float {
+		if (pts.size() >= 4) {
+			// Piecewise-linear interpolation across valid slice detections (follows warp curves!)
+			if (y <= pts.front().first)
+				return pts.front().second + slope * (y - pts.front().first);
+			if (y >= pts.back().first)
+				return pts.back().second + slope * (y - pts.back().first);
+			for (size_t i = 0; i + 1 < pts.size(); ++i) {
+				if (y >= pts[i].first && y <= pts[i + 1].first) {
+					float t = (y - pts[i].first) / std::max(1e-3f, pts[i + 1].first - pts[i].first);
+					return pts[i].second + t * (pts[i + 1].second - pts[i].second);
+				}
+			}
+		}
+		return xMid + slope * (y - yMidRef);
+	};
+
+	// 3. Per-column vertical shear estimation via height-filtered Theil-Sen linear fit (immune to scribbles & zero endpoint bias!)
+	const int nZones = std::clamp(totalCols, 3, 12);
+	std::vector<float> zoneYShift(nZones, 0.0f);
+	float yTopRef = float(yTop), yBotRef = float(yBot);
+	{
+		std::vector<float> zMid(nZones, yMid), zTop(nZones, float(yTop)), zBot(nZones, float(yBot)), zH(nZones, 0.0f);
+		std::vector<uint8_t> zValid(nZones, 0);
+		std::vector<float> zRowG(h, 0.0f);
+		std::vector<float> heights;
+		for (int z = 0; z < nZones; ++z) {
+			const int zx0 = std::clamp(static_cast<int>(xCWStartMid + (cwSpan * z) / nZones), 1, w - 2);
+			const int zx1 = std::clamp(static_cast<int>(xCWStartMid + (cwSpan * (z + 1)) / nZones), zx0 + 1, w - 1);
+			float zMaxG = 0.0f;
+			for (int y = 0; y < h; ++y) {
+				const uint8_t* r = src.data(0, y);
+				int64_t g = 0;
+				for (int x = zx0; x < zx1; ++x)
+					g += std::abs(int(r[x + 1]) - int(r[x - 1]));
+				zRowG[y] = float(g) / float(zx1 - zx0);
+				if (zRowG[y] > zMaxG)
+					zMaxG = zRowG[y];
+			}
+			if (zMaxG < 6.0f)
+				continue;
+			const float zThr = zMaxG * 0.34f;
+			int bestT = -1, bestB = -1, cS = -1, cGap = 0;
+			for (int y = 0; y < h; ++y) {
+				if (zRowG[y] >= zThr) {
+					if (cS < 0) cS = y;
+					cGap = 0;
+				} else if (cS >= 0) {
+					if (++cGap >= 6) {
+						int eY = y - cGap + 1;
+						if (eY - cS > bestB - bestT) { bestT = cS; bestB = eY; }
+						cS = -1; cGap = 0;
+					}
+				}
+			}
+			if (cS >= 0) {
+				int eY = h - cGap;
+				if (eY - cS > bestB - bestT) { bestT = cS; bestB = eY; }
+			}
+			if (bestT >= 0 && bestB - bestT >= 16) {
+				zTop[z] = float(bestT);
+				zBot[z] = float(bestB);
+				zMid[z] = 0.5f * (bestT + bestB);
+				zH[z] = float(bestB - bestT);
+				zValid[z] = 1;
+				heights.push_back(zH[z]);
+			}
+		}
+		if (heights.size() >= 3) {
+			const float medH = medianOf(heights);
+			std::vector<int> goodZ;
+			for (int z = 0; z < nZones; ++z) {
+				if (zValid[z] && zH[z] >= 0.85f * medH && zH[z] <= 1.15f * medH)
+					goodZ.push_back(z);
+				else
+					zValid[z] = 0;
+			}
+			if (goodZ.size() >= 3) {
+				std::vector<float> zSlopes;
+				for (size_t i = 0; i < goodZ.size(); ++i)
+					for (size_t j = i + 1; j < goodZ.size(); ++j)
+						zSlopes.push_back((zMid[goodZ[j]] - zMid[goodZ[i]]) / float(goodZ[j] - goodZ[i]));
+				const float zSlope = zSlopes.empty() ? 0.0f : medianOf(zSlopes);
+				const float zCenter = 0.5f * float(nZones - 1);
+				// Suppress tiny noise slopes on flat barcodes (< 1.5 px across entire width)
+				const float effSlope = (std::abs(zSlope) * float(nZones - 1) >= 1.5f) ? zSlope : 0.0f;
+				for (int z = 0; z < nZones; ++z)
+					zoneYShift[z] = effSlope * (float(z) - zCenter);
+				std::vector<float> topRefs, botRefs;
+				for (int z : goodZ) {
+					topRefs.push_back(zTop[z] - zoneYShift[z]);
+					botRefs.push_back(zBot[z] - zoneYShift[z]);
+				}
+				yTopRef = medianOf(topRefs);
+				yBotRef = medianOf(botRefs);
+			}
+		}
+	}
+
+	auto colYShift = [&](float colFrac) -> float {
+		float fz = std::clamp(colFrac * float(nZones) - 0.5f, 0.0f, float(nZones - 1));
+		int iz = std::min(static_cast<int>(fz), nZones - 2);
+		float t = fz - iz;
+		return zoneYShift[iz] + t * (zoneYShift[iz + 1] - zoneYShift[iz]);
+	};
+
+	const float refSpanH = yBotRef - yTopRef;
+	if (refSpanH < 14.0f)
+		return false;
+
+	// Compute warp-compensated vertical row-transition difference profile rowDiff[y]
+	std::vector<float> rowDiff(h, 0.0f);
+	const int rdY0 = std::max(1, static_cast<int>(std::floor(yTopRef)) - 6);
+	const int rdY1 = std::min(h - 1, static_cast<int>(std::ceil(yBotRef)) + 6);
+	for (int y = rdY0; y < rdY1; ++y) {
+		double diffSum = 0.0;
+		int cnt = 0;
+		for (int z = 0; z < nZones; ++z) {
+			const int sy = static_cast<int>(std::lround(y + zoneYShift[z]));
+			if (sy <= 0 || sy >= h - 1)
+				continue;
+			const int zx0 = std::clamp(static_cast<int>(xCWStartMid + (cwSpan * z) / nZones), 0, w - 1);
+			const int zx1 = std::clamp(static_cast<int>(xCWStartMid + (cwSpan * (z + 1)) / nZones), zx0 + 1, w);
+			const uint8_t* rm = src.data(0, sy - 1);
+			const uint8_t* rc = src.data(0, sy);
+			for (int x = zx0; x < zx1; x += 2) {
+				diffSum += std::abs(int(rc[x]) - int(rm[x]));
+				++cnt;
+			}
+		}
+		if (cnt > 0)
+			rowDiff[y] = static_cast<float>(diffSum / cnt);
+	}
+
+	auto sampleRD = [&](float fy) -> float {
+		if (fy < 0.0f || fy >= float(h - 1))
+			return 0.0f;
+		int iy = static_cast<int>(fy);
+		float t = fy - iy;
+		return rowDiff[iy] + t * (rowDiff[iy + 1] - rowDiff[iy]);
+	};
+
+	// Comb-filter search for exact PDF417 row height hRow & phase y0
+	const float minHRow = std::max(2.0f, 1.8f * modW);
+	const float maxHRow = std::min(refSpanH / 3.0f, 5.5f * modW);
+	if (maxHRow <= minHRow)
+		return false;
+
+	auto scoreComb = [&](float hRow, float y0) -> float {
+		float bSum = 0.0f, mSum = 0.0f;
+		int n = 0;
+		for (float ry = y0; ry <= yBotRef + 0.5f * hRow; ry += hRow) {
+			bSum += sampleRD(ry);
+			if (ry + 0.5f * hRow <= yBotRef)
+				mSum += sampleRD(ry + 0.5f * hRow);
+			++n;
+		}
+		if (n < 3)
+			return -1e9f;
+		return (bSum - 0.95f * mSum) / float(n);
+	};
+
+	struct CombPeak { float hRow, y0, sc; };
+	std::vector<CombPeak> topPeaks;
+	for (float hr = minHRow; hr <= maxHRow; hr += 0.14f) {
+		float bestSc = -1e9f, bestY0 = yTopRef;
+		const float y0Lo = yTopRef - 0.5f * hr;
+		const float y0Hi = yTopRef + 0.8f * hr;
+		for (float y0 = y0Lo; y0 <= y0Hi; y0 += std::max(0.25f, hr * 0.08f)) {
+			float sc = scoreComb(hr, y0);
+			if (sc > bestSc) {
+				bestSc = sc;
+				bestY0 = y0;
+			}
+		}
+		topPeaks.push_back({hr, bestY0, bestSc});
+	}
+	if (topPeaks.empty())
+		return false;
+	std::sort(topPeaks.begin(), topPeaks.end(), [](const CombPeak& a, const CombPeak& b) { return a.sc > b.sc; });
+
+	// Refine top 2 distinct row-height hypotheses + ensure canonical ~3:1 ratio is always represented
+	std::vector<CombPeak> candGrid;
+	for (const auto& pk : topPeaks) {
+		bool distinct = true;
+		for (const auto& ex : candGrid)
+			if (std::abs(ex.hRow - pk.hRow) < std::max(0.35f, 0.14f * pk.hRow))
+				distinct = false;
+		if (!distinct)
+			continue;
+		CombPeak best = pk;
+		for (float dhr = -0.14f; dhr <= 0.14f; dhr += 0.02f) {
+			float hr = pk.hRow + dhr;
+			if (hr < minHRow) continue;
+			for (float dy = -0.6f; dy <= 0.6f; dy += 0.15f) {
+				float sc = scoreComb(hr, pk.y0 + dy);
+				if (sc > best.sc)
+					best = {hr, pk.y0 + dy, sc};
+			}
+		}
+		candGrid.push_back(best);
+		if (candGrid.size() >= 2)
+			break;
+	}
+	bool hasCanon = false;
+	for (const auto& ex : candGrid)
+		if (ex.hRow >= 2.4f * modW && ex.hRow <= 3.6f * modW)
+			hasCanon = true;
+	if (!hasCanon) {
+		for (const auto& pk : topPeaks) {
+			if (pk.hRow >= 2.4f * modW && pk.hRow <= 3.6f * modW) {
+				CombPeak best = pk;
+				for (float dhr = -0.14f; dhr <= 0.14f; dhr += 0.02f) {
+					float hr = pk.hRow + dhr;
+					if (hr < minHRow) continue;
+					for (float dy = -0.6f; dy <= 0.6f; dy += 0.15f) {
+						float sc = scoreComb(hr, pk.y0 + dy);
+						if (sc > best.sc)
+							best = {hr, pk.y0 + dy, sc};
+					}
+				}
+				candGrid.push_back(best);
+				break;
+			}
+		}
+	}
+
+	// Fast 2-stage cluster-restricted cell demodulator
+	auto sampleCell = [&](float x0, float mCell, float ya, float yb, float v17[17], float v34[34]) -> bool {
+		int iy0 = std::clamp(static_cast<int>(std::floor(ya)), 0, h - 1);
+		int iy1 = std::clamp(static_cast<int>(std::ceil(yb)), iy0 + 1, h);
+		const int ny = iy1 - iy0;
+		float mean34 = 0.0f;
+		for (int k = 0; k < 34; ++k) {
+			const float fx = std::clamp(x0 + (k * 0.5f + 0.25f) * mCell, 0.0f, float(w - 1));
+			const int ix = std::min(static_cast<int>(fx), w - 2);
+			const float tx = fx - ix;
+			float sum = 0.0f;
+			for (int y = iy0; y < iy1; ++y) {
+				const uint8_t* r = src.data(0, y);
+				sum += r[ix] + tx * (r[ix + 1] - r[ix]);
+			}
+			v34[k] = sum / float(ny);
+			mean34 += v34[k];
+		}
+		mean34 /= 34.0f;
+		float norm34 = 0.0f;
+		for (int k = 0; k < 34; ++k) {
+			v34[k] -= mean34;
+			norm34 += v34[k] * v34[k];
+		}
+		if (norm34 < 1e-3f)
+			return false;
+		const float inv34 = 1.0f / std::sqrt(norm34);
+		for (int k = 0; k < 34; ++k)
+			v34[k] *= inv34;
+
+		float mean17 = 0.0f;
+		for (int m = 0; m < 17; ++m) {
+			v17[m] = 0.5f * (v34[2 * m] + v34[2 * m + 1]);
+			mean17 += v17[m];
+		}
+		mean17 /= 17.0f;
+		float norm17 = 0.0f;
+		for (int m = 0; m < 17; ++m) {
+			v17[m] -= mean17;
+			norm17 += v17[m] * v17[m];
+		}
+		if (norm17 < 1e-4f)
+			return false;
+		const float inv17 = 1.0f / std::sqrt(norm17);
+		for (int m = 0; m < 17; ++m)
+			v17[m] *= inv17;
+		return true;
+	};
+
+	auto matchCluster = [&](const float v17[17], const float v34[34], int cl, int& outCw) -> float {
+		// Stage A: screen 929 patterns with 17-module dot product -> top 8
+		int topIdx[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+		float topVal[8] = {-2, -2, -2, -2, -2, -2, -2, -2};
+		float worstTop = -2.0f;
+		int worstPos = 0;
+		const auto& c17 = tpl.c17[cl];
+		for (int cw = 0; cw < 929; ++cw) {
+			const float* t = c17[cw].data();
+			float d = 0.0f;
+			for (int m = 0; m < 17; ++m)
+				d += t[m] * v17[m];
+			if (d > worstTop) {
+				topVal[worstPos] = d;
+				topIdx[worstPos] = cw;
+				worstTop = topVal[0];
+				worstPos = 0;
+				for (int j = 1; j < 8; ++j)
+					if (topVal[j] < worstTop) {
+						worstTop = topVal[j];
+						worstPos = j;
+					}
+			}
+		}
+		// Stage B: refine top 8 with exact 34-half-module PSF dot product
+		float bestCorr = -2.0f;
+		int bestCw = 0;
+		const auto& c34 = tpl.c34[cl];
+		for (int j = 0; j < 8; ++j) {
+			const int cw = topIdx[j];
+			const float* t = c34[cw].data();
+			float d = 0.0f;
+			for (int k = 0; k < 34; ++k)
+				d += t[k] * v34[k];
+			if (d > bestCorr) {
+				bestCorr = d;
+				bestCw = cw;
+			}
+		}
+		outCw = bestCw;
+		return bestCorr;
+	};
+
+	// 4. For each candidate row-grid hypothesis, read Row Indicators -> vote metadata -> Theil-Sen lock (yRow0, hRow) -> demodulate -> erasure RS!
+	for (const auto& grid : candGrid) {
+		float hRow = grid.hRow;
+		const float y0 = grid.y0;
+		const int estRows = std::clamp(static_cast<int>(std::lround((yBotRef - y0) / hRow)), 3, 90);
+
+		struct IndObs {
+			int side; // 0 = left, 1 = right
+			int rowNum;
+			int k;
+			int indVal;
+			float yCenter;
+			float corr;
+		};
+		std::vector<IndObs> obs;
+		obs.reserve(estRows * 2);
+
+		// Vote on metadata from Left (col 0) & Right (col totalCols - 1) Row Indicators across all estRows
+		std::array<int, 31> upperVotes{};
+		std::array<int, 3> lowerVotes{};
+		std::array<int, 9> ecVotes{};
+		std::array<int, 31> colVotes{};
+
+		for (int r = 0; r < estRows; ++r) {
+			const float ryMid = y0 + (r + 0.5f) * hRow;
+			const float xL = evalEdge(ryMid + colYShift(0.0f), xCWStartMid, slopeL, yMid, inliersL);
+			const float xR = evalEdge(ryMid + colYShift(1.0f), xCWEndMid, slopeR, yMid, inliersR);
+			const float mCell = (xR - xL) / (17.0f * float(totalCols));
+			if (mCell < 0.9f || mCell > 9.0f)
+				continue;
+
+			for (int side = 0; side < 2; ++side) {
+				const bool isLeft = (side == 0);
+				const float colFrac = isLeft ? (0.5f / totalCols) : ((totalCols - 0.5f) / totalCols);
+				const float ys = colYShift(colFrac);
+				const float ya = y0 + r * hRow + ys + 0.16f * hRow;
+				const float yb = y0 + (r + 1) * hRow + ys - 0.16f * hRow;
+				const float xCell = isLeft ? xL : (xR - 17.0f * mCell);
+				float v17[17], v34[34];
+				if (!sampleCell(xCell, mCell, ya, yb, v17, v34))
+					continue;
+				int bestCw = 0, bestCl = 0;
+				float bestC = -2.0f;
+				for (int cl = 0; cl < 3; ++cl) {
+					int cw = 0;
+					float sc = matchCluster(v17, v34, cl, cw);
+					if (sc > bestC) {
+						bestC = sc;
+						bestCw = cw;
+						bestCl = cl;
+					}
+				}
+				if (bestC < 0.72f)
+					continue;
+				const int rowNum = (bestCw / 30) * 3 + bestCl;
+				const int indVal = bestCw % 30;
+				if (rowNum < 0 || rowNum >= 90)
+					continue;
+				const int k = isLeft ? (rowNum % 3) : ((rowNum + 2) % 3);
+				obs.push_back({side, rowNum, k, indVal, ryMid, bestC});
+				if (k == 0 && indVal <= 30)
+					upperVotes[indVal]++;
+				else if (k == 1) {
+					int ec = indVal / 3;
+					int lo = indVal % 3;
+					if (ec >= 0 && ec <= 8) ecVotes[ec]++;
+					if (lo >= 0 && lo <= 2) lowerVotes[lo]++;
+				} else if (k == 2 && indVal + 1 <= 30) {
+					colVotes[indVal + 1]++;
+				}
+			}
+		}
+
+		auto argMax = [](const auto& arr, int startIdx = 0) -> std::pair<int, int> {
+			int bestI = startIdx, bestV = 0;
+			for (int i = startIdx; i < Size(arr); ++i)
+				if (arr[i] > bestV) {
+					bestV = arr[i];
+					bestI = i;
+				}
+			return {bestI, bestV};
+		};
+
+		auto [upperIdx, upperCnt] = argMax(upperVotes, 0);
+		auto [lowerIdx, lowerCnt] = argMax(lowerVotes, 0);
+		auto [ecLevel, ecCnt] = argMax(ecVotes, 0);
+		auto [votedCols, colCnt] = argMax(colVotes, 1);
+		if (upperCnt < 2 || ecCnt < 2 || obs.size() < 4)
+			continue;
+
+		outStrongRightSideUp = true;
+
+		const int numRows = upperIdx * 3 + 1 + (lowerCnt > 0 ? lowerIdx : 0);
+		const int numDataCols = (colCnt >= 2) ? votedCols : (totalCols - 2);
+		if (numRows < 3 || numRows > 90 || numDataCols < 1 || numDataCols > 30)
+			continue;
+		const int effTotalCols = numDataCols + 2;
+		const int N = numRows * numDataCols;
+		const int numECC = 1 << (ecLevel + 1);
+		if (N < 4 || N > 928 || numECC < 2 || numECC >= N)
+			continue;
+
+		// Check whether both edges are valid OR one edge was corrupted by a pen stroke/clip (anchorMode: 0=both, 1=left, 2=right)
+		int leftConsistent = 0, rightConsistent = 0;
+		for (const auto& o : obs) {
+			bool matchMeta = false;
+			if (o.k == 0 && o.indVal == upperIdx) matchMeta = true;
+			else if (o.k == 1 && (o.indVal / 3) == ecLevel && (lowerCnt == 0 || (o.indVal % 3) == lowerIdx)) matchMeta = true;
+			else if (o.k == 2 && o.indVal + 1 == numDataCols) matchMeta = true;
+			if (matchMeta) {
+				if (o.side == 0) ++leftConsistent;
+				else ++rightConsistent;
+			}
+		}
+
+		int anchorMode = 0; // 0 = both edges, 1 = anchor left edge + modWL, 2 = anchor right edge + modWR
+		float anchorModW = modW;
+		if (std::abs(effTotalCols - totalCols) > 1) {
+			if (colCnt < 4)
+				continue;
+			if (leftConsistent >= rightConsistent + 3 && leftConsistent >= 4) {
+				anchorMode = 1;
+				anchorModW = modWL;
+			} else if (rightConsistent >= leftConsistent + 3 && rightConsistent >= 4) {
+				anchorMode = 2;
+				anchorModW = modWR;
+			} else {
+				continue;
+			}
+		}
+
+		// Filter indicator observations to the trusted side(s) and fit exact (yRow0, hRow) via Theil-Sen regression!
+		// This eliminates top-row offset cutoffs AND removes cumulative 0.04 px/row drift over 32-row KV symbols!
+		std::vector<const IndObs*> goodObs;
+		for (const auto& o : obs) {
+			if (anchorMode == 1 && o.side != 0) continue;
+			if (anchorMode == 2 && o.side != 1) continue;
+			if (o.rowNum >= numRows) continue;
+			bool matchMeta = false;
+			if (o.k == 0 && o.indVal == upperIdx) matchMeta = true;
+			else if (o.k == 1 && (o.indVal / 3) == ecLevel) matchMeta = true;
+			else if (o.k == 2 && o.indVal + 1 == numDataCols) matchMeta = true;
+			if (matchMeta)
+				goodObs.push_back(&o);
+		}
+		if (goodObs.size() < 4)
+			continue;
+
+		std::vector<float> rowSlopes;
+		const int minDr = std::max(2, numRows / 3);
+		for (size_t i = 0; i < goodObs.size(); ++i) {
+			for (size_t j = i + 1; j < goodObs.size(); ++j) {
+				if (goodObs[j]->side != goodObs[i]->side)
+					continue;
+				const int dr = goodObs[j]->rowNum - goodObs[i]->rowNum;
+				if (std::abs(dr) < minDr)
+					continue;
+				const float sl = (goodObs[j]->yCenter - goodObs[i]->yCenter) / float(dr);
+				if (sl >= hRow * 0.85f && sl <= hRow * 1.15f)
+					rowSlopes.push_back(sl);
+			}
+		}
+		if (!rowSlopes.empty())
+			hRow = medianOf(rowSlopes);
+
+		std::vector<float> yRow0Cands;
+		for (const auto* o : goodObs)
+			yRow0Cands.push_back(o->yCenter - (o->rowNum + 0.5f) * hRow);
+		const float yRow0 = medianOf(yRow0Cands);
+
+		int inlierRows = 0;
+		for (const auto* o : goodObs) {
+			const float predY = yRow0 + (o->rowNum + 0.5f) * hRow;
+			if (std::abs(o->yCenter - predY) <= 0.40f * hRow)
+				++inlierRows;
+		}
+		if (inlierRows < 4)
+			continue;
+		if (yRow0 < -4.0f * hRow || yRow0 + numRows * hRow > float(h) + 4.0f * hRow)
+			continue;
+
+		// If anchored from one side (corrupted opposite guard), fine-tune anchorModW by matching the opposite indicator column!
+		if (anchorMode != 0) {
+			float bestScore = -1e9f, bestM = anchorModW;
+			for (int im = -5; im <= 5; ++im) {
+				const float testM = anchorModW * (1.0f + im * 0.008f);
+				const float testCW = 17.0f * testM;
+				float scSum = 0.0f;
+				int scCnt = 0;
+				const int rStep = std::max(1, numRows / 8);
+				for (int r = 0; r < numRows; r += rStep) {
+					const int cl = r % 3;
+					const float ryMid = yRow0 + (r + 0.5f) * hRow;
+					const float ys = colYShift(anchorMode == 1 ? 0.95f : 0.05f);
+					const float ya = yRow0 + r * hRow + ys + 0.16f * hRow;
+					const float yb = yRow0 + (r + 1) * hRow + ys - 0.16f * hRow;
+					float xTest = 0.0f;
+					if (anchorMode == 1) {
+						const float xL = evalEdge(ryMid + colYShift(0.0f), xCWStartMid, slopeL, yMid, inliersL);
+						xTest = xL + float(effTotalCols - 1) * testCW;
+					} else {
+						const float xR = evalEdge(ryMid + colYShift(1.0f), xCWEndMid, slopeR, yMid, inliersR);
+						xTest = xR - float(effTotalCols) * testCW;
+					}
+					if (xTest < 0.0f || xTest + testCW > float(w))
+						continue;
+					float v17[17], v34[34];
+					if (sampleCell(xTest, testM, ya, yb, v17, v34)) {
+						int cw = 0;
+						scSum += matchCluster(v17, v34, cl, cw);
+						++scCnt;
+					}
+				}
+				if (scCnt >= 3 && scSum / float(scCnt) > bestScore) {
+					bestScore = scSum / float(scCnt);
+					bestM = testM;
+				}
+			}
+			anchorModW = bestM;
+		}
+
+		// 5-6. Demodulate all N codewords + progressive erasure-aware GF(929) Reed-Solomon decoding.
+		//      Pass A: fast linear/sheared grid. Pass B (only if Pass A fails): chained per-band 2D warp tracker!
+		auto matchCluster17 = [&](const float v17[17], int cl) -> float {
+			float best = -2.0f;
+			const auto& c17 = tpl.c17[cl];
+			for (int cw = 0; cw < 929; ++cw) {
+				const float* t = c17[cw].data();
+				float d = 0.0f;
+				for (int m = 0; m < 17; ++m)
+					d += t[m] * v17[m];
+				if (d > best)
+					best = d;
+			}
+			return best;
+		};
+
+		auto evalRowEdges = [&](float ryMid, float& outXL, float& outXR) {
+			if (anchorMode == 0) {
+				outXL = evalEdge(ryMid + colYShift(0.0f), xCWStartMid, slopeL, yMid, inliersL);
+				outXR = evalEdge(ryMid + colYShift(1.0f), xCWEndMid, slopeR, yMid, inliersR);
+			} else if (anchorMode == 1) {
+				outXL = evalEdge(ryMid + colYShift(0.0f), xCWStartMid, slopeL, yMid, inliersL);
+				outXR = outXL + float(effTotalCols) * 17.0f * anchorModW;
+			} else {
+				outXR = evalEdge(ryMid + colYShift(1.0f), xCWEndMid, slopeR, yMid, inliersR);
+				outXL = outXR - float(effTotalCols) * 17.0f * anchorModW;
+			}
+		};
+
+		auto tryDemodAndRS = [&](const std::vector<float>* cellDx, const std::vector<float>* cellDy) -> bool {
+			std::vector<int> codewords(N, 0);
+			std::vector<float> corrs(N, 0.0f);
+			double sumCorr = 0.0;
+			for (int r = 0; r < numRows; ++r) {
+				const int cl = r % 3;
+				const float ryMid = yRow0 + (r + 0.5f) * hRow;
+				float xL = 0.0f, xR = 0.0f;
+				evalRowEdges(ryMid, xL, xR);
+				const float cellW = (xR - xL) / float(effTotalCols);
+				const float mCell = cellW / 17.0f;
+				if (mCell < 0.85f || mCell > 9.5f)
+					continue;
+
+				for (int c = 0; c < numDataCols; ++c) {
+					const int idx = r * numDataCols + c;
+					const float colFrac = (float(c + 1) + 0.5f) / float(effTotalCols);
+					const float ys = colYShift(colFrac) + (cellDy ? (*cellDy)[idx] : 0.0f);
+					const float ya = yRow0 + r * hRow + ys + 0.16f * hRow;
+					const float yb = yRow0 + (r + 1) * hRow + ys - 0.16f * hRow;
+					const float baseX = xL + float(c + 1) * cellW + (cellDx ? (*cellDx)[idx] : 0.0f);
+
+					float v17[17], v34[34];
+					int bestCw = 0;
+					float bestC = -2.0f;
+					float bestDx = 0.0f;
+					if (sampleCell(baseX, mCell, ya, yb, v17, v34))
+						bestC = matchCluster(v17, v34, cl, bestCw);
+					// Local sub-pixel X alignment only on weaker cells (keeps easy cells fast!)
+					if (bestC < 0.88f) {
+						for (float dFrac : {-0.32f, 0.32f}) {
+							if (sampleCell(baseX + dFrac * mCell, mCell, ya, yb, v17, v34)) {
+								int cw = 0;
+								float sc = matchCluster(v17, v34, cl, cw);
+								if (sc > bestC) {
+									bestC = sc;
+									bestCw = cw;
+									bestDx = dFrac * mCell;
+								}
+							}
+						}
+					}
+					// Local sub-pixel Y alignment on still-weak cells (handles residual warp/shear curvature)
+					if (bestC < 0.78f) {
+						for (float dyFrac : {-0.22f, 0.22f}) {
+							const float dy = dyFrac * hRow;
+							if (sampleCell(baseX + bestDx, mCell, ya + dy, yb + dy, v17, v34)) {
+								int cw = 0;
+								float sc = matchCluster(v17, v34, cl, cw);
+								if (sc > bestC) {
+									bestC = sc;
+									bestCw = cw;
+								}
+							}
+						}
+					}
+					codewords[idx] = bestCw;
+					corrs[idx] = std::max(0.0f, bestC);
+					sumCorr += corrs[idx];
+				}
+			}
+			if (sumCorr / float(N) < 0.50)
+				return false;
+
+			std::vector<int> order(N);
+			for (int i = 0; i < N; ++i) order[i] = i;
+			std::sort(order.begin(), order.end(), [&](int a, int b) { return corrs[a] < corrs[b]; });
+
+			int cnt55 = 0, cnt65 = 0, cnt72 = 0, cnt80 = 0;
+			for (int i = 0; i < N; ++i) {
+				if (corrs[i] < 0.55f) ++cnt55;
+				if (corrs[i] < 0.65f) ++cnt65;
+				if (corrs[i] < 0.72f) ++cnt72;
+				if (corrs[i] < 0.80f) ++cnt80;
+			}
+			const int minUnused = std::max(2, (numECC + 6) / 7);
+			const int maxErase = std::max(0, numECC - minUnused);
+			const int rawTryE[8] = {cnt55, cnt65, cnt72, cnt80, numECC / 2, (numECC * 3) / 4, (numECC * 7) / 8, 0};
+			std::vector<int> tryE;
+			for (int e : rawTryE) {
+				int ce = std::clamp(e, 0, maxErase);
+				if (std::find(tryE.begin(), tryE.end(), ce) == tryE.end())
+					tryE.push_back(ce);
+			}
+
+			for (int nErase : tryE) {
+				std::vector<int> cw = codewords;
+				std::vector<int> erasures(order.begin(), order.begin() + nErase);
+				std::sort(erasures.begin(), erasures.end());
+				auto uec = ReedSolomonDecode(RSField::PDF417, cw, numECC, erasures);
+				// Strict UEC guard (>= 0.15 AND >= 2 unused parity codewords -> < 1/863,041 RS false-accept) + exact SLD check!
+				if (!uec || *uec < 0.15 || (*uec * numECC) < 1.99)
+					continue;
+				if (cw[0] < 1 || cw[0] + numECC != N)
+					continue;
+				auto dr = Pdf417::Decode(cw);
+				if (dr.error() || dr.content().bytes.empty())
+					continue;
+				dr.setEcLevel(std::to_string(numECC * 100 / N) + "%");
+				dr.addExtra(BarcodeExtra::UEC, *uec, -1.0);
+				const float mOut = (anchorMode == 0) ? modW : anchorModW;
+				auto getXL = [&](float y) {
+					if (anchorMode == 2)
+						return evalEdge(y, xCWEndMid, slopeR, yMid, inliersR) - float(effTotalCols) * 17.0f * mOut;
+					return evalEdge(y, xCWStartMid, slopeL, yMid, inliersL);
+				};
+				auto getXR = [&](float y) {
+					if (anchorMode == 1)
+						return evalEdge(y, xCWStartMid, slopeL, yMid, inliersL) + float(effTotalCols) * 17.0f * mOut;
+					return evalEdge(y, xCWEndMid, slopeR, yMid, inliersR);
+				};
+				int yT = std::clamp(static_cast<int>(std::lround(yRow0)), 0, h - 1);
+				int yB = std::clamp(static_cast<int>(std::lround(yRow0 + numRows * hRow)), 0, h - 1);
+				int xTL = std::clamp(static_cast<int>(std::lround(getXL(float(yT)) - 17.0f * mOut)), 0, w - 1);
+				int xTR = std::clamp(static_cast<int>(std::lround(getXR(float(yT)) + 18.0f * mOut)), 0, w - 1);
+				int xBL = std::clamp(static_cast<int>(std::lround(getXL(float(yB)) - 17.0f * mOut)), 0, w - 1);
+				int xBR = std::clamp(static_cast<int>(std::lround(getXR(float(yB)) + 18.0f * mOut)), 0, w - 1);
+				Position pos{PointI{xTL, yT}, PointI{xTR, yT}, PointI{xBR, yB}, PointI{xBL, yB}};
+				outData = MatrixBarcode(std::move(dr), DetectorResult(BitMatrix{}, std::move(pos)), BarcodeFormat::PDF417);
+				return true;
+			}
+			return false;
+		};
+
+		// Pass A: fast unwarped (linear shear only) decode
+		if (tryDemodAndRS(nullptr, nullptr))
+			return true;
+
+		// Pass B: Chained per-(band, column) 2D warp tracker (recovers wave-warped & single-edge-anchored PDF417!)
+		{
+			const int nBands = (numRows >= 18) ? 3 : ((numRows >= 10) ? 2 : 1);
+			std::vector<float> bandCenterR(nBands, 0.0f);
+			std::vector<std::vector<float>> bandDx(nBands, std::vector<float>(numDataCols, 0.0f));
+			std::vector<std::vector<float>> bandDy(nBands, std::vector<float>(numDataCols, 0.0f));
+
+			for (int b = 0; b < nBands; ++b) {
+				const int r0 = (b * numRows) / nBands;
+				const int r1 = ((b + 1) * numRows) / nBands;
+				bandCenterR[b] = 0.5f * float(r0 + r1 - 1);
+				std::vector<int> sampleRows;
+				const int spanR = std::max(1, r1 - r0);
+				const int nSamp = std::min(4, spanR);
+				for (int s = 0; s < nSamp; ++s)
+					sampleRows.push_back(r0 + ((2 * s + 1) * spanR) / (2 * nSamp));
+
+				auto scoreColOffset = [&](int c, float dxPx, float dyPx) -> float {
+					const float colFrac = (float(c + 1) + 0.5f) / float(effTotalCols);
+					const float baseYs = colYShift(colFrac) + dyPx;
+					float scSum = 0.0f;
+					int scCnt = 0;
+					for (int r : sampleRows) {
+						const float ryMid = yRow0 + (r + 0.5f) * hRow;
+						float xL = 0.0f, xR = 0.0f;
+						evalRowEdges(ryMid, xL, xR);
+						const float cellW = (xR - xL) / float(effTotalCols);
+						const float mCell = cellW / 17.0f;
+						if (mCell < 0.85f || mCell > 9.5f)
+							continue;
+						const float ya = yRow0 + r * hRow + baseYs + 0.16f * hRow;
+						const float yb = yRow0 + (r + 1) * hRow + baseYs - 0.16f * hRow;
+						const float baseX = xL + float(c + 1) * cellW + dxPx;
+						float v17[17], v34[34];
+						if (sampleCell(baseX, mCell, ya, yb, v17, v34)) {
+							scSum += matchCluster17(v17, r % 3);
+							++scCnt;
+						}
+					}
+					return (scCnt > 0) ? (scSum / float(scCnt)) : -2.0f;
+				};
+
+				const float mRef = (anchorMode == 0) ? modW : anchorModW;
+				float curDx = 0.0f, curDy = 0.0f;
+				const bool fromRight = (anchorMode == 2) || (anchorMode == 0 && bestStopCorr > bestStartCorr + 0.04f);
+				const int cStart = fromRight ? (numDataCols - 1) : 0;
+				const int cStep = fromRight ? -1 : 1;
+				for (int ci = 0; ci < numDataCols; ++ci) {
+					const int c = cStart + ci * cStep;
+					// 1) Coarse X search (+/- 2.0 mod on first col, +/- 1.25 mod around chained curDx thereafter)
+					float bestDx = curDx, bestDy = curDy;
+					float bestSc = scoreColOffset(c, curDx, curDy);
+					const int xRad = (ci == 0) ? 8 : 5;
+					for (int ix = -xRad; ix <= xRad; ++ix) {
+						if (ix == 0) continue;
+						const float tx = curDx + ix * 0.25f * mRef;
+						float sc = scoreColOffset(c, tx, curDy);
+						if (sc > bestSc) { bestSc = sc; bestDx = tx; }
+					}
+					// 2) Y search (+/- 0.75 rows around chained curDy, clamped to +/- 1.5 rows)
+					for (int iy = -5; iy <= 5; ++iy) {
+						if (iy == 0) continue;
+						const float ty = std::clamp(curDy + iy * 0.15f * hRow, -1.5f * hRow, 1.5f * hRow);
+						float sc = scoreColOffset(c, bestDx, ty);
+						if (sc > bestSc) { bestSc = sc; bestDy = ty; }
+					}
+					// 3) Fine X polish (+/- 0.20 modules)
+					const float midDx = bestDx;
+					for (int ix : {-2, -1, 1, 2}) {
+						const float tx = midDx + ix * 0.10f * mRef;
+						float sc = scoreColOffset(c, tx, bestDy);
+						if (sc > bestSc) { bestSc = sc; bestDx = tx; }
+					}
+					// Only update chained state if this column had a genuine clean lock (prevents pen/stamp hijacking!)
+					if (bestSc >= 0.74f) {
+						curDx = bestDx;
+						curDy = bestDy;
+					}
+					bandDx[b][c] = curDx;
+					bandDy[b][c] = curDy;
+				}
+			}
+
+			// Vertically interpolate (bandDx, bandDy) smoothly to every row r
+			std::vector<float> cellDx(N, 0.0f), cellDy(N, 0.0f);
+			for (int r = 0; r < numRows; ++r) {
+				for (int c = 0; c < numDataCols; ++c) {
+					float dx = bandDx[0][c], dy = bandDy[0][c];
+					if (nBands > 1) {
+						if (float(r) <= bandCenterR.front()) {
+							dx = bandDx.front()[c];
+							dy = bandDy.front()[c];
+						} else if (float(r) >= bandCenterR.back()) {
+							dx = bandDx.back()[c];
+							dy = bandDy.back()[c];
+						} else {
+							for (int b = 0; b + 1 < nBands; ++b) {
+								if (float(r) >= bandCenterR[b] && float(r) <= bandCenterR[b + 1]) {
+									float t = (float(r) - bandCenterR[b]) / std::max(1e-3f, bandCenterR[b + 1] - bandCenterR[b]);
+									dx = bandDx[b][c] + t * (bandDx[b + 1][c] - bandDx[b][c]);
+									dy = bandDy[b][c] + t * (bandDy[b + 1][c] - bandDy[b][c]);
+									break;
+								}
+							}
+						}
+					}
+					cellDx[r * numDataCols + c] = dx;
+					cellDy[r * numDataCols + c] = dy;
+				}
+			}
+			if (tryDemodAndRS(&cellDx, &cellDy))
+				return true;
+		}
+	}
+	return false;
+}
+
+static Barcodes DecodePDF417MatchedFilterROI(const ImageView& src)
+{
+	static const PDF417PSFTemplates tpl;
+	BarcodeData bd;
+	bool strongRightSideUp = false, sawWideBar = false;
+	if (DecodePDF417MatchedFilterOneDir(src, tpl, bd, strongRightSideUp, sawWideBar)) {
+		Barcodes out;
+		out.emplace_back(std::move(bd));
+		return out;
+	}
+	// Also check 180-deg upside-down PDF417 only when 0-deg did NOT already lock right-side-up indicators AND saw wide bars
+	const int w = src.width(), h = src.height();
+	if (!strongRightSideUp && sawWideBar && w >= 110 && h >= 24 && w <= h * 16 && w * h <= 600000) {
+		Image rot(w, h, ImageFormat::Lum);
+		auto* dst = const_cast<uint8_t*>(rot.data());
+		for (int y = 0; y < h; ++y) {
+			const uint8_t* r = src.data(0, h - 1 - y);
+			uint8_t* o = dst + static_cast<size_t>(y) * w;
+			for (int x = 0; x < w; ++x)
+				o[x] = r[w - 1 - x];
+		}
+		bool dummy1 = false, dummy2 = false;
+		if (DecodePDF417MatchedFilterOneDir(rot, tpl, bd, dummy1, dummy2)) {
+			for (int i = 0; i < 4; ++i)
+				bd.position[i] = {w - 1 - bd.position[i].x, h - 1 - bd.position[i].y};
+			Barcodes out;
+			out.emplace_back(std::move(bd));
+			return out;
+		}
+	}
+	return {};
+}
+#endif
+
 static inline int PopCount16(uint16_t m)
 {
 	int c = 0;
@@ -2189,7 +3575,7 @@ Barcodes DetectAndReadDeskewedROIs(const ImageView& lumIv, const ReaderOptions& 
 	if (maxAdditionalSymbols <= 0)
 		return {};
 
-	auto rois = FindBarcodeROIs(lumIv);
+	auto rois = FindBarcodeROIs(lumIv, existing);
 	if (rois.empty())
 		return {};
 
@@ -2260,6 +3646,12 @@ Barcodes DetectAndReadDeskewedROIs(const ImageView& lumIv, const ReaderOptions& 
 	std::unique_ptr<MultiFormatReader> isoFastReader;
 	if (!effIsoFormats.empty())
 		isoFastReader = std::make_unique<MultiFormatReader>(isoFastOpts);
+
+	ReaderOptions dmOpts = opts;
+	dmOpts.formats(BarcodeFormat::DataMatrix).tryDownscale(false).maxNumberOfSymbols(roiMaxSymbols);
+	std::unique_ptr<MultiFormatReader> dmOnlyReader;
+	if (opts.hasAnyFormat(BarcodeFormat::DataMatrix))
+		dmOnlyReader = std::make_unique<MultiFormatReader>(dmOpts);
 
 	enum class PassFamily : uint8_t
 	{
@@ -2736,6 +4128,14 @@ Barcodes DetectAndReadDeskewedROIs(const ImageView& lumIv, const ReaderOptions& 
 					return true;
 				}
 			}
+			if (!roi.isAnisotropic && !addedNonLinear && dmOnlyReader && std::max(roiW, roiH) <= 190) {
+				Image up3 = Upscale3xROI(workCrop);
+				HybridBinarizer bm3(up3);
+				if (tryWorkBitmap(bm3, *dmOnlyReader, PassFamily::Upscale2x, 3.0f)) {
+					finalizeLinear();
+					return true;
+				}
+			}
 			if (roi.isAnisotropic && upFastAniso && upAnisoReader) {
 				if (roiH <= 160) {
 					GlobalHistogramBinarizer gbm(up);
@@ -2763,6 +4163,23 @@ Barcodes DetectAndReadDeskewedROIs(const ImageView& lumIv, const ReaderOptions& 
 					finalizeLinear();
 					return true;
 				}
+			}
+		}
+#endif
+
+#ifdef ZXING_ENABLE_PDF417
+		// Pass 5b1: Zero-threshold grayscale grid-locked PSF matched-filter + erasure-RS PDF417 fallback!
+		if (roi.isAnisotropic && opts.hasAnyFormat(BarcodeFormat::PDF417) && !addedNonLinear && linearClusters.empty() &&
+			roiW >= 110 && roiH >= 28) {
+			if (auto pf = DecodePDF417MatchedFilterROI(workCrop); !pf.empty()) {
+				for (auto& r : pf) {
+					r.d->position = MapPositionToFullImage(r.position(), roi, roiW, roiH, 1.0f);
+					r.d->isInverted = inverted;
+					if (pushAccepted(std::move(r), roi))
+						addedNonLinear = true;
+				}
+				if (addedNonLinear)
+					return true;
 			}
 		}
 #endif
@@ -2825,6 +4242,39 @@ Barcodes DetectAndReadDeskewedROIs(const ImageView& lumIv, const ReaderOptions& 
 			return;
 		if (AlreadyCoveredByExisting(roi, existing) || AlreadyCoveredByExisting(roi, found))
 			return;
+
+		// Fast DataMatrix-only path for compact Pass-C 2D peaks (skips QR/Aztec/Sauvola/Unsharp -> ~1 ms per peak!)
+		if (roi.isSmall2DPeak) {
+			if (!dmOnlyReader)
+				return;
+			int roiW = 0, roiH = 0;
+			uint8_t borderLum = 240;
+			Image crop = WarpROI(lumIv, roi, roiW, roiH, borderLum);
+			auto tryDm = [&](const ImageView& iv, float scale, bool inv) -> bool {
+				HybridBinarizer bm(iv);
+				auto rs = dmOnlyReader->read(bm, std::clamp(remaining, 1, 2));
+				bool got = false;
+				for (auto& r : rs) {
+					r.d->position = MapPositionToFullImage(r.position(), roi, roiW, roiH, scale);
+					r.d->isInverted = inv;
+					if (pushAccepted(std::move(r), roi))
+						got = true;
+				}
+				return got;
+			};
+			auto tryDmAllScales = [&](const ImageView& iv, bool inv) -> bool {
+				if (tryDm(iv, 1.0f, inv))
+					return true;
+				if (tryDm(Upscale2xROI(iv), 2.0f, inv))
+					return true;
+				if (std::max(roiW, roiH) <= 170 && tryDm(Upscale3xROI(iv), 3.0f, inv))
+					return true;
+				return false;
+			};
+			if (!tryDmAllScales(crop, false) && opts.tryInvert() && IsLikelyInvertedSticker(crop, borderLum))
+				tryDmAllScales(InvertGrayROI(crop), true);
+			return;
+		}
 
 		const MultiFormatReader* primaryReader =
 			roi.isStacked ? stackedReader.get() : (roi.isAnisotropic ? anisoReader.get() : isoReader.get());

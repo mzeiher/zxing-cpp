@@ -7,6 +7,8 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
+#include <span>
 
 namespace ZXing {
 namespace Pdf417 {
@@ -35,6 +37,9 @@ public:
 	static int GetDecodedValue(const std::array<int, BARS_IN_MODULE>& moduleBitCount);
 
 	static int GetCodeword(const std::array<int, 6>& ne2ep);
+
+	static std::span<const uint16_t> SymbolTable();
+	static std::span<const uint16_t> CodewordTable();
 };
 
 } // Pdf417
