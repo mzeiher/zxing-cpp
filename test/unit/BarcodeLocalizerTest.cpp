@@ -103,6 +103,25 @@ static std::vector<uint8_t> UpscaleBicubic(const uint8_t* src, int sw, int sh, i
 	return dst;
 }
 
+// Draw a white-on-black sticker, rotated around the page center
+static void DrawInvertedSticker(std::vector<uint8_t>& page, int W, int H, const BitMatrix& bm, double modPx, double rowPx,
+								double padPx, double angleDeg)
+{
+	const double coreW = bm.width() * modPx, coreH = bm.height() * rowPx;
+	const double sw = coreW + 2 * padPx, sh = coreH + 2 * padPx;
+	const double rad = angleDeg * std::numbers::pi / 180.0;
+	const double ca = std::cos(rad), sa = std::sin(rad);
+	for (int y = 0; y < H; ++y)
+		for (int x = 0; x < W; ++x) {
+			const double dx = x - W / 2, dy = y - H / 2;
+			const double u = dx * ca + dy * sa + sw / 2 - padPx, v = -dx * sa + dy * ca + sh / 2 - padPx;
+			if (u < -padPx || v < -padPx || u >= coreW + padPx || v >= coreH + padPx)
+				continue;
+			const bool isBar = u >= 0 && v >= 0 && u < coreW && v < coreH && bm.get(int(u / modPx), int(v / rowPx));
+			page[static_cast<size_t>(y) * W + x] = isBar ? 245 : 15;
+		}
+}
+
 static ReaderOptions DefaultDocOptions()
 {
 	return ReaderOptions()
@@ -868,7 +887,7 @@ TEST(BarcodeLocalizerTest, Inverted2DStickers_12PerBusyA4Page_AndGrey120Stickers
 	EXPECT_EQ(matched, 12);
 }
 
-TEST(BarcodeLocalizerTest, DarkPatch1DFallback_ExcludesDXFilmEdge_AndGuardsTiltedITF)
+TEST(BarcodeLocalizerTest, DarkPatch1DFallback_ExcludesDXFilmEdge)
 {
 	// Regression #2a: bold heading / DX-Film-Edge pattern inside a grey bar on a bright A4 page
 	// must NOT produce a DXFilmEdge false positive from the pixel-inverted 1D dark-patch fallback.
@@ -909,46 +928,50 @@ TEST(BarcodeLocalizerTest, DarkPatch1DFallback_ExcludesDXFilmEdge_AndGuardsTilte
 		for (const auto& r : res)
 			EXPECT_NE(r.format(), BarcodeFormat::DXFilmEdge) << "Unexpected DXFilmEdge false positive: " << r.text();
 	}
+}
 
-	// Regression #2b: tilted (20 deg) inverted 10-digit ITF sticker on a bright A4 page must NOT return
-	// a truncated substring (e.g. "484584" or "1833") from an axis-aligned diagonal scanline cut!
-	{
-		const std::string payload = "4845848097";
-		MultiFormatWriter writer(BarcodeFormat::ITF);
-		writer.setMargin(0);
-		auto bm = writer.encode(std::wstring(payload.begin(), payload.end()), 0, 1);
-		const double modPx = 3.0;
-		const double barH = 78.0;
-		const double coreW = bm.width() * modPx;
-		const double pad = 10.0 * modPx;
-		const double sw = coreW + 2.0 * pad;
-		const double sh = barH + 2.0 * pad;
+TEST(BarcodeLocalizerTest, InvertedITFSticker_Tilted_NeverReturnsTruncatedNumber)
+{
+	const int W = 1240, H = 1000;
+	uint32_t seed = 1;
+	int right = 0, total = 0;
+	for (double modPx : {2.5, 3.3, 5.0})
+		for (double angle : {8.0, 12.0, 20.0, 30.0})
+			for (int i = 0; i < 8; ++i) {
+				std::string payload = i == 0 ? "4845848097" : i == 1 ? "9928201725" : "";
+				while (payload.size() < 10) {
+					seed = seed * 1664525u + 1013904223u;
+					payload += char('0' + (seed >> 24) % 10);
+				}
+				MultiFormatWriter writer(BarcodeFormat::ITF);
+				writer.setMargin(0);
+				auto bm = writer.encode(std::wstring(payload.begin(), payload.end()), 0, 1);
+				std::vector<uint8_t> page(static_cast<size_t>(W) * H, 245);
+				DrawInvertedSticker(page, W, H, bm, modPx, 26 * modPx, 10 * modPx, angle);
 
-		std::vector<uint8_t> page(static_cast<size_t>(W) * H, 245);
-		const double rad = 20.0 * 3.14159265358979323846 / 180.0;
-		const double ca = std::cos(rad), sa = std::sin(rad);
-		const double cx = W * 0.5, cy = H * 0.5;
-		const int diag = static_cast<int>(std::ceil(std::hypot(sw, sh))) / 2 + 6;
-		for (int y = std::max(0, int(cy) - diag); y < std::min(H, int(cy) + diag); ++y) {
-			for (int x = std::max(0, int(cx) - diag); x < std::min(W, int(cx) + diag); ++x) {
-				double dx = x - cx, dy = y - cy;
-				double sx = dx * ca + dy * sa + sw * 0.5;
-				double sy = -dx * sa + dy * ca + sh * 0.5;
-				if (sx >= 0.0 && sy >= 0.0 && sx < sw && sy < sh) {
-					double u = sx - pad, v = sy - pad;
-					bool whiteBar = false;
-					if (u >= 0.0 && u < coreW && v >= 0.0 && v < barH)
-						whiteBar = bm.get(std::clamp(static_cast<int>(u / modPx), 0, bm.width() - 1), 0);
-					page[static_cast<size_t>(y) * W + x] = whiteBar ? 245 : 15;
+				++total;
+				for (const auto& r : ReadBarcodes({page.data(), W, H, ImageFormat::Lum}, DefaultDocOptions())) {
+					EXPECT_EQ(r.text(), payload) << "mod=" << modPx << " angle=" << angle;
+					right += r.text() == payload;
 				}
 			}
-		}
+	EXPECT_GE(right, total * 3 / 4);
+}
 
+TEST(BarcodeLocalizerTest, InvertedPDF417Sticker_OnBrightPage)
+{
+	const int W = 1240, H = 1000;
+	const std::string payload = "REQ-123456789012345678901234567890";
+	MultiFormatWriter writer(BarcodeFormat::PDF417);
+	writer.setMargin(0);
+	auto bm = writer.encode(std::wstring(payload.begin(), payload.end()), 0, 0);
+	for (int margin : {2, 4, 10}) {
+		std::vector<uint8_t> page(static_cast<size_t>(W) * H, 245);
+		DrawInvertedSticker(page, W, H, bm, 3, 3, margin * 3, 0);
 		auto res = ReadBarcodes({page.data(), W, H, ImageFormat::Lum}, DefaultDocOptions());
-		for (const auto& r : res)
-			EXPECT_EQ(r.text(), payload) << "Truncated/wrong ITF read on 20-deg inverted sticker!";
-		ASSERT_EQ(res.size(), 1u);
-		EXPECT_EQ(res[0].format(), BarcodeFormat::ITF);
+		ASSERT_EQ(res.size(), 1u) << "margin=" << margin;
+		EXPECT_EQ(res[0].format(), BarcodeFormat::PDF417);
 		EXPECT_EQ(res[0].text(), payload);
+		EXPECT_TRUE(res[0].isInverted());
 	}
 }

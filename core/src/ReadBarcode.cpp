@@ -21,7 +21,6 @@
 #endif
 
 #include <climits>
-#include <cmath>
 #include <memory>
 #include <stdexcept>
 
@@ -287,6 +286,40 @@ Barcode ReadBarcode(const ImageView& _iv, const ReaderOptions& opts)
 	return FirstOrDefault(ReadBarcodes(_iv, ReaderOptions(opts).maxNumberOfSymbols(1)));
 }
 
+// ITF has no checksum and its start/stop patterns also occur inside the symbol, so scanlines leaving a tilted symbol through
+// its top or bottom decode as a shorter number. Look for the quiet zones along the axis of the symbol, not the scanline.
+static bool HasITFQuietZones(const ImageView& iv, const Barcode& barcode)
+{
+	const auto& pos = barcode.position();
+	const auto lum = [&iv](PointF p) {
+		return *iv.data(std::clamp(int(p.x + 0.5), 0, iv.width() - 1), std::clamp(int(p.y + 0.5), 0, iv.height() - 1));
+	};
+	const PointF left = (PointF(pos[0]) + PointF(pos[3])) / 2, right = (PointF(pos[1]) + PointF(pos[2])) / 2;
+	const PointF span = right - left;
+	const double modSize = length(span) / (9 * Size(barcode.text()) + 8);
+
+	int min = 255, max = 0;
+	for (int i = 0; i <= 64; ++i) {
+		const int v = lum(left + i / 64.0 * span);
+		min = std::min(min, v);
+		max = std::max(max, v);
+	}
+
+	const auto isQuiet = [&](PointF start, PointF edge, PointF outside) {
+		// the direction of a shorter edge is too imprecise
+		if (maxAbsComponent(edge) < std::max(4.0, 2 * modSize))
+			return false;
+		PointF dir = normalized(PointF(edge.y, -edge.x));
+		if (dot(dir, outside) < 0)
+			dir = -1.0 * dir;
+		int bright = 0, total = 0;
+		for (double d = 1.5; d <= 6; d += 0.5, ++total)
+			bright += lum(start + d * modSize * dir) > (min + max) / 2;
+		return bright * 10 >= total * 9;
+	};
+	return isQuiet(left, PointF(pos[3] - pos[0]), -1.0 * span) && isQuiet(right, PointF(pos[2] - pos[1]), span);
+}
+
 Barcodes ReadBarcodes(const ImageView& _iv, const ReaderOptions& opts)
 {
 	if (sizeof(PatternType) < 4 && (_iv.width() > 0xffff || _iv.height() > 0xffff))
@@ -515,56 +548,14 @@ Barcodes ReadBarcodes(const ImageView& _iv, const ReaderOptions& opts)
 			if (patches.size() > 64)
 				patches.resize(64);
 
-			ReaderOptions invPatchLinearOpts = opts;
-			BarcodeFormats allLinear(BarcodeFormat::AllLinear);
-			BarcodeFormats invLinearFormats = opts.formats().empty() ? allLinear : (allLinear & opts.formats());
-			invPatchLinearOpts.formats(invLinearFormats).tryDownscale(false);
-			std::unique_ptr<MultiFormatReader> invPatchLinearReader;
-			if (!invLinearFormats.empty())
-				invPatchLinearReader = std::make_unique<MultiFormatReader>(invPatchLinearOpts);
-
-			auto hasCleanItfQuietZones = [](const ImageView& invPatch, const Position& pos) -> bool {
-				const float dx = float(pos[1].x - pos[0].x);
-				const float dy = float(pos[1].y - pos[0].y);
-				const float len = std::hypot(dx, dy);
-				if (len < 24.0f)
-					return false;
-				const float ux = dx / len, uy = dy / len;
-				const int pw = invPatch.width(), ph = invPatch.height();
-				// Sample luminance range along the decoded barcode span to get an adaptive threshold
-				uint8_t lo = 255, hi = 0;
-				const float midX0 = 0.5f * (pos[0].x + pos[3].x);
-				const float midY0 = 0.5f * (pos[0].y + pos[3].y);
-				const float midX1 = 0.5f * (pos[1].x + pos[2].x);
-				const float midY1 = 0.5f * (pos[1].y + pos[2].y);
-				for (int s = 0; s <= 24; ++s) {
-					float t = s / 24.0f;
-					int x = std::clamp(static_cast<int>(std::lround(midX0 + t * (midX1 - midX0))), 0, pw - 1);
-					int y = std::clamp(static_cast<int>(std::lround(midY0 + t * (midY1 - midY0))), 0, ph - 1);
-					uint8_t v = *invPatch.data(x, y);
-					if (v < lo) lo = v;
-					if (v > hi) hi = v;
-				}
-				if (int(hi) - int(lo) < 35)
-					return false;
-				const int thr = (int(lo) + int(hi)) / 2;
-				// Check both ends (before start and after stop) for a clean bright quiet zone (no adjacent tilted bars!)
-				const int qzSteps = std::clamp(static_cast<int>(std::lround(len * 0.06f)), 6, 16);
-				auto checkEnd = [&](float sx, float sy, float dir) -> bool {
-					int bright = 0, tested = 0;
-					for (int k = 2; k <= qzSteps; ++k) {
-						int x = static_cast<int>(std::lround(sx + dir * k * ux));
-						int y = static_cast<int>(std::lround(sy + dir * k * uy));
-						if (x < 0 || x >= pw || y < 0 || y >= ph)
-							break;
-						++tested;
-						if (*invPatch.data(x, y) > thr)
-							++bright;
-					}
-					return tested >= 4 && bright * 10 >= tested * 9;
-				};
-				return checkEnd(midX0, midY0, -1.0f) && checkEnd(midX1, midY1, 1.0f);
-			};
+			BarcodeFormats invPatchFormats(BarcodeFormat::AllLinear | BarcodeFormat::PDF417);
+			if (!opts.formats().empty())
+				invPatchFormats = invPatchFormats & opts.formats();
+			ReaderOptions invPatchOpts = opts;
+			invPatchOpts.formats(invPatchFormats).tryDownscale(false);
+			std::unique_ptr<MultiFormatReader> invPatchReader;
+			if (!invPatchFormats.empty())
+				invPatchReader = std::make_unique<MultiFormatReader>(invPatchOpts);
 
 			for (const auto& pb : patches) {
 				if (maxSymbols <= 0)
@@ -597,10 +588,10 @@ Barcodes ReadBarcodes(const ImageView& _iv, const ReaderOptions& opts)
 					if (maxSymbols <= 0)
 						break;
 				}
-				// If a dark patch yielded nothing via BitMatrix inversion and 1D formats are enabled,
-				// also try pixel-inverted luminance (GlobalHistogramBinarizer's 1D row path does not honor BitMatrix::flipAll).
-				// Exclude DXFilmEdge (false-positives on bold headings over grey bars) and guard ITF against truncated diagonal cuts!
-				if (res.size() == beforePatch && maxSymbols > 0 && invPatchLinearReader &&
+				// If a dark patch yielded nothing via BitMatrix inversion, also try pixel-inverted luminance for the
+				// row based formats (GlobalHistogramBinarizer's 1D row path does not honor BitMatrix::flipAll).
+				// Exclude DXFilmEdge (false-positives on bold headings over grey bars).
+				if (res.size() == beforePatch && maxSymbols > 0 && invPatchReader &&
 					std::max(pb.x1 - pb.x0, pb.y1 - pb.y0) >= 88) {
 					const int pw = pb.x1 - pb.x0, ph = pb.y1 - pb.y0;
 					LumImage invPatch(pw, ph);
@@ -611,13 +602,12 @@ Barcodes ReadBarcodes(const ImageView& _iv, const ReaderOptions& opts)
 							*dst++ = static_cast<uint8_t>(255 - src[x]);
 					}
 					auto pbm = CreateBitmap(opts.binarizer(), invPatch);
-					auto rs = invPatchLinearReader->read(*pbm, maxSymbols);
+					auto rs = invPatchReader->read(*pbm, maxSymbols);
 					const int minItfLines = std::max(4, int(opts.minLineCount()) * 2);
 					for (auto& r : rs) {
 						if (r.format() == BarcodeFormat::DXFilmEdge)
 							continue;
-						if (r.format() == BarcodeFormat::ITF &&
-							(r.lineCount() < minItfLines || !hasCleanItfQuietZones(invPatch, r.position())))
+						if (r.format() == BarcodeFormat::ITF && (r.lineCount() < minItfLines || !HasITFQuietZones(invPatch, r)))
 							continue;
 						for (int k = 0; k < 4; ++k) {
 							r.d->position[k].x += pb.x0;

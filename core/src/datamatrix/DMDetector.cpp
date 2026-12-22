@@ -1167,7 +1167,7 @@ static DetectorResults Scan(EdgeTracer& startTracer, std::array<DMRegressionLine
 			auto curveR = buildBoundaryCurve(rawLineRPts, cTR, cBR, inwardFrom(cTR, cBR, centerRef), dimR, 0.3);
 
 			BitMatrix bits(dimT, dimR);
-			bool ok = true;
+			bool ok = mod2Pix.isValid();
 			for (int y = 0; y < dimR && ok; ++y) {
 				const double v = (y + 0.5) / dimR;
 				for (int x = 0; x < dimT; ++x) {
