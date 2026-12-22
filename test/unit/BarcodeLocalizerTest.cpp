@@ -809,3 +809,146 @@ TEST(BarcodeLocalizerTest, Inverted1DSticker_10ModuleMargin_TiltedAndUpright)
 		EXPECT_TRUE(res[0].isInverted());
 	}
 }
+
+TEST(BarcodeLocalizerTest, Inverted2DStickers_12PerBusyA4Page_AndGrey120Stickers)
+{
+	// Regression #1: dark-patch cap must not drop stickers on busy A4 pages with 12+ dark patches,
+	// and medium-grey (lum=120) inverted stickers must also be detected.
+	const int W = 1654, H = 2339; // 200 dpi A4
+	std::vector<uint8_t> page(static_cast<size_t>(W) * H, 245);
+
+	// Draw 10 large dark heading bars across the top/bottom to consume lower cap slots
+	for (int b = 0; b < 10; ++b) {
+		const int bx = 80 + (b % 2) * 760;
+		const int by = 40 + (b / 2) * 56;
+		for (int y = by; y < by + 36; ++y)
+			for (int x = bx; x < bx + 680; ++x)
+				page[static_cast<size_t>(y) * W + x] = ((x / 6) % 3 == 0 && y > by + 6 && y < by + 30) ? 235 : 30;
+	}
+
+	// Place 12 distinct inverted 2D stickers (QR, DataMatrix, Aztec; last 3 on grey=120 background!)
+	const BarcodeFormat fmts[3] = {BarcodeFormat::QRCode, BarcodeFormat::DataMatrix, BarcodeFormat::Aztec};
+	std::vector<std::string> expected;
+	for (int i = 0; i < 12; ++i) {
+		const BarcodeFormat fmt = fmts[i % 3];
+		const std::string txt = "BUSY-INV-" + std::to_string(100 + i);
+		expected.push_back(txt);
+		MultiFormatWriter writer(fmt);
+		writer.setMargin(0);
+		auto bm = writer.encode(std::wstring(txt.begin(), txt.end()), 0, 0);
+		const int modPx = 4;
+		const int pad = 3 * modPx;
+		const int sw = bm.width() * modPx + 2 * pad;
+		const int sh = bm.height() * modPx + 2 * pad;
+		const int ox = 140 + (i % 3) * 480;
+		const int oy = 420 + (i / 3) * 440;
+		const uint8_t bgLum = (i >= 9) ? 120 : 15; // test medium-grey (120) inverted stickers too!
+		for (int y = 0; y < sh; ++y) {
+			for (int x = 0; x < sw; ++x) {
+				int u = x - pad, v = y - pad;
+				bool whiteMod = false;
+				if (u >= 0 && u < bm.width() * modPx && v >= 0 && v < bm.height() * modPx)
+					whiteMod = bm.get(u / modPx, v / modPx);
+				page[static_cast<size_t>(oy + y) * W + (ox + x)] = whiteMod ? 245 : bgLum;
+			}
+		}
+	}
+
+	auto res = ReadBarcodes({page.data(), W, H, ImageFormat::Lum}, DefaultDocOptions());
+	int matched = 0;
+	for (const auto& exp : expected) {
+		bool found = false;
+		for (const auto& r : res)
+			if (r.text() == exp)
+				found = true;
+		EXPECT_TRUE(found) << "Missing inverted 2D sticker on busy A4 page: " << exp;
+		if (found)
+			++matched;
+	}
+	EXPECT_EQ(matched, 12);
+}
+
+TEST(BarcodeLocalizerTest, DarkPatch1DFallback_ExcludesDXFilmEdge_AndGuardsTiltedITF)
+{
+	// Regression #2a: bold heading / DX-Film-Edge pattern inside a grey bar on a bright A4 page
+	// must NOT produce a DXFilmEdge false positive from the pixel-inverted 1D dark-patch fallback.
+	const int W = 1654, H = 2339;
+	{
+		// Construct a genuine 2-track DX Film Edge "20-10" symbol (23 modules wide: clock track + data track)
+		const std::string clockBits = "11111010101010101010111"; // 5B 1W ... 3B (23 mods)
+		const std::string dataBits  = "10101000101000101000101"; // start(10101) + 0 + 20(0010100) + 0 + 10(1010) + p(0) + 0 + stop(101)
+		const int modPx = 4, trackH = 12, gapH = 8, pad = 20;
+		const int sw = 23 * modPx + 2 * pad;
+		const int sh = 2 * trackH + gapH + 2 * pad;
+
+		// Sanity-check that the un-inverted DXFilmEdge symbol itself decodes as DXFilmEdge "20-10"
+		std::vector<uint8_t> plain(static_cast<size_t>(sw) * sh, 240);
+		for (int m = 0; m < 23; ++m) {
+			if (clockBits[m] == '1')
+				for (int y = pad; y < pad + trackH; ++y)
+					for (int dx = 0; dx < modPx; ++dx)
+						plain[static_cast<size_t>(y) * sw + (pad + m * modPx + dx)] = 15;
+			if (dataBits[m] == '1')
+				for (int y = pad + trackH + gapH; y < pad + 2 * trackH + gapH; ++y)
+					for (int dx = 0; dx < modPx; ++dx)
+						plain[static_cast<size_t>(y) * sw + (pad + m * modPx + dx)] = 15;
+		}
+		auto sanity = ReadBarcodes({plain.data(), sw, sh, ImageFormat::Lum}, DefaultDocOptions());
+		ASSERT_EQ(sanity.size(), 1u);
+		ASSERT_EQ(sanity[0].format(), BarcodeFormat::DXFilmEdge);
+		ASSERT_EQ(sanity[0].text(), "20-10");
+
+		// Now invert it onto a grey bar on a bright A4 page (mimicking p0156's grey heading bar)
+		std::vector<uint8_t> page(static_cast<size_t>(W) * H, 245);
+		const int ox = 330, oy = 120;
+		for (int y = 0; y < sh; ++y)
+			for (int x = 0; x < sw; ++x)
+				page[static_cast<size_t>(oy + y) * W + (ox + x)] = (plain[static_cast<size_t>(y) * sw + x] < 128) ? 240 : 95;
+
+		auto res = ReadBarcodes({page.data(), W, H, ImageFormat::Lum}, DefaultDocOptions());
+		for (const auto& r : res)
+			EXPECT_NE(r.format(), BarcodeFormat::DXFilmEdge) << "Unexpected DXFilmEdge false positive: " << r.text();
+	}
+
+	// Regression #2b: tilted (20 deg) inverted 10-digit ITF sticker on a bright A4 page must NOT return
+	// a truncated substring (e.g. "484584" or "1833") from an axis-aligned diagonal scanline cut!
+	{
+		const std::string payload = "4845848097";
+		MultiFormatWriter writer(BarcodeFormat::ITF);
+		writer.setMargin(0);
+		auto bm = writer.encode(std::wstring(payload.begin(), payload.end()), 0, 1);
+		const double modPx = 3.0;
+		const double barH = 78.0;
+		const double coreW = bm.width() * modPx;
+		const double pad = 10.0 * modPx;
+		const double sw = coreW + 2.0 * pad;
+		const double sh = barH + 2.0 * pad;
+
+		std::vector<uint8_t> page(static_cast<size_t>(W) * H, 245);
+		const double rad = 20.0 * 3.14159265358979323846 / 180.0;
+		const double ca = std::cos(rad), sa = std::sin(rad);
+		const double cx = W * 0.5, cy = H * 0.5;
+		const int diag = static_cast<int>(std::ceil(std::hypot(sw, sh))) / 2 + 6;
+		for (int y = std::max(0, int(cy) - diag); y < std::min(H, int(cy) + diag); ++y) {
+			for (int x = std::max(0, int(cx) - diag); x < std::min(W, int(cx) + diag); ++x) {
+				double dx = x - cx, dy = y - cy;
+				double sx = dx * ca + dy * sa + sw * 0.5;
+				double sy = -dx * sa + dy * ca + sh * 0.5;
+				if (sx >= 0.0 && sy >= 0.0 && sx < sw && sy < sh) {
+					double u = sx - pad, v = sy - pad;
+					bool whiteBar = false;
+					if (u >= 0.0 && u < coreW && v >= 0.0 && v < barH)
+						whiteBar = bm.get(std::clamp(static_cast<int>(u / modPx), 0, bm.width() - 1), 0);
+					page[static_cast<size_t>(y) * W + x] = whiteBar ? 245 : 15;
+				}
+			}
+		}
+
+		auto res = ReadBarcodes({page.data(), W, H, ImageFormat::Lum}, DefaultDocOptions());
+		for (const auto& r : res)
+			EXPECT_EQ(r.text(), payload) << "Truncated/wrong ITF read on 20-deg inverted sticker!";
+		ASSERT_EQ(res.size(), 1u);
+		EXPECT_EQ(res[0].format(), BarcodeFormat::ITF);
+		EXPECT_EQ(res[0].text(), payload);
+	}
+}
