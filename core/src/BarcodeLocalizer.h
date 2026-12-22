@@ -25,4 +25,16 @@ Barcodes DetectAndReadDeskewedROIs(const ImageView& lumIv, const ReaderOptions& 
 								   const MultiFormatReader& reader, const Barcodes& existing,
 								   int maxAdditionalSymbols);
 
+/**
+ * Oriented geometric overlap test for two barcode positions.
+ * Distinguishes overlapping detections of the same symbol from nearby stacked tilted labels.
+ */
+bool BarcodesAtSameLocation(const Position& a, const Position& b);
+
+/**
+ * Deduplicates agreeing detections and resolves conflicting texts at the same physical location:
+ * drops both conflicting readings unless one has clearly stronger evidence.
+ */
+void ResolveLocationConflicts(Barcodes& list);
+
 } // namespace ZXing

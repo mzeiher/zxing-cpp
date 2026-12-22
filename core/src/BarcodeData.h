@@ -48,6 +48,7 @@ struct BarcodeData
 #endif
 	TextMode defaultTextMode = TextMode::HRI;
 	int lineCount = 0;
+	int passCount = 1;
 	bool isMirrored = false;
 	bool isInverted = false;
 

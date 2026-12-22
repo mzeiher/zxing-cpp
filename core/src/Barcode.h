@@ -78,6 +78,7 @@ class Barcode
 	friend Barcode MergeStructuredAppendSequence(const Barcodes&);
 	friend Barcodes ReadBarcodes(const ImageView&, const ReaderOptions&);
 	friend Barcodes DetectAndReadDeskewedROIs(const ImageView&, const ReaderOptions&, const MultiFormatReader&, const Barcodes&, int);
+	friend void ResolveLocationConflicts(Barcodes&);
 	friend Barcode CreateBarcode(const void*, int, int, const CreatorOptions&);
 	friend Image WriteBarcodeToImage(const Barcode&, const WriterOptions&);
 	friend std::string WriteBarcodeToSVG(const Barcode&, const WriterOptions&);

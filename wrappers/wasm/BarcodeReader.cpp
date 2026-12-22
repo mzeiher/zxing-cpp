@@ -126,6 +126,8 @@ static ReaderOptions ToReaderOptions(const WasmReaderOptions& wasmOpts)
 #if ZXING_WASM_IMAGE_DECODING
 std::vector<ReadResult> readBarcodesFromImage(int bufferPtr, int bufferLength, bool tryHarder, std::string format, int maxSymbols)
 {
+	if (bufferPtr == 0 || bufferLength <= 0)
+		return {{"", "", {}, "Invalid empty image buffer"}};
 	int width, height, channels;
 	std::unique_ptr<stbi_uc, void (*)(void*)> buffer(
 		stbi_load_from_memory(reinterpret_cast<const unsigned char*>(bufferPtr), bufferLength, &width, &height, &channels, 1),
@@ -138,6 +140,8 @@ std::vector<ReadResult> readBarcodesFromImage(int bufferPtr, int bufferLength, b
 
 std::vector<ReadResult> readBarcodesFromImageWithOptions(int bufferPtr, int bufferLength, WasmReaderOptions wasmOpts)
 {
+	if (bufferPtr == 0 || bufferLength <= 0)
+		return {{"", "", {}, "Invalid empty image buffer"}};
 	int width, height, channels;
 	std::unique_ptr<stbi_uc, void (*)(void*)> buffer(
 		stbi_load_from_memory(reinterpret_cast<const unsigned char*>(bufferPtr), bufferLength, &width, &height, &channels, 1),
@@ -171,6 +175,8 @@ std::vector<ReadResult> readBarcodesFromGrayscale(int bufferPtr, int imgWidth, i
 
 std::vector<ReadResult> readBarcodesFromBuffer(int bufferPtr, int imgWidth, int imgHeight, int channels, WasmReaderOptions wasmOpts)
 {
+	if (bufferPtr == 0 || imgWidth <= 0 || imgHeight <= 0)
+		return {{"", "", {}, "Invalid buffer or image dimensions"}};
 	ImageFormat fmt = ImageFormat::RGBA;
 	if (channels == 1)
 		fmt = ImageFormat::Lum;

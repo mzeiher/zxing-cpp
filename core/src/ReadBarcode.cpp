@@ -327,8 +327,7 @@ Barcodes ReadBarcodes(const ImageView& _iv, const ReaderOptions& opts)
 				return true;
 			if (e.format() != r.format() || e.bytes() != r.bytes() || e.error() != r.error())
 				return false;
-			return HaveIntersectingBoundingBoxes(e.position(), r.position()) ||
-				   IsInside(Center(e.position()), r.position()) || IsInside(Center(r.position()), e.position());
+			return BarcodesAtSameLocation(e.position(), r.position());
 		});
 	};
 
@@ -381,6 +380,9 @@ Barcodes ReadBarcodes(const ImageView& _iv, const ReaderOptions& opts)
 			}
 		}
 	}
+
+	if (res.size() > 1)
+		ResolveLocationConflicts(res);
 
 	if (opts.returnErrors()) {
 		// if symbols overlap and one is in error remove it

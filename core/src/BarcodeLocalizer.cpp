@@ -531,20 +531,31 @@ static Image WarpROI(const ImageView& fullIv, const ROICandidate& roi, int& roiW
 	const float halfW = roiW * 0.5f;
 	const float halfH = roiH * 0.5f;
 
-	// Estimate border luminance from quiet-zone edges
+	// Estimate border luminance robustly using median of up to 24 samples around all 4 outer edges
+	// (immune to single-pixel hits on black form lines/text at 45 deg tilt!)
 	uint8_t border = 240;
 	{
-		int sum = 0, cnt = 0;
-		for (int k = -1; k <= 1; k += 2) {
-			float sx = roi.cx + k * roi.halfU * 0.92f * ca;
-			float sy = roi.cy + k * roi.halfU * 0.92f * sa;
-			if (sx >= 0 && sy >= 0 && sx < fullIv.width() && sy < fullIv.height()) {
-				sum += *fullIv.data(int(sx), int(sy));
-				cnt++;
+		uint8_t samples[24];
+		int cnt = 0;
+		for (int s = 0; s < 6; ++s) {
+			const float frac = -0.8f + 0.32f * s;
+			for (int k : {-1, 1}) {
+				float sx = roi.cx + (k * roi.halfU * 0.92f) * ca - (frac * roi.halfV) * sa;
+				float sy = roi.cy + (k * roi.halfU * 0.92f) * sa + (frac * roi.halfV) * ca;
+				if (sx >= 0 && sy >= 0 && sx < fullIv.width() && sy < fullIv.height())
+					samples[cnt++] = *fullIv.data(int(sx), int(sy));
+			}
+			for (int k : {-1, 1}) {
+				float sx = roi.cx + (frac * roi.halfU) * ca - (k * roi.halfV * 0.92f) * sa;
+				float sy = roi.cy + (frac * roi.halfU) * sa + (k * roi.halfV * 0.92f) * ca;
+				if (sx >= 0 && sy >= 0 && sx < fullIv.width() && sy < fullIv.height())
+					samples[cnt++] = *fullIv.data(int(sx), int(sy));
 			}
 		}
-		if (cnt > 0)
-			border = static_cast<uint8_t>(sum / cnt);
+		if (cnt > 0) {
+			std::nth_element(samples, samples + cnt / 2, samples + cnt);
+			border = samples[cnt / 2];
+		}
 	}
 	borderLum = border;
 
@@ -599,7 +610,7 @@ static Position MapPositionToFullImage(const Position& pos, const ROICandidate& 
 	return mapped;
 }
 
-static bool PointInsideROICore(const PointI& pt, const ROICandidate& roi, float margin = 12.0f)
+static bool PointInsideROICore(const PointI& pt, const ROICandidate& roi, float margin = 4.0f)
 {
 	const float dx = float(pt.x) - roi.cx;
 	const float dy = float(pt.y) - roi.cy;
@@ -617,12 +628,11 @@ static bool IsDuplicateInList(const Barcodes& list, const Barcode& r, const ROIC
 			return true;
 		if (e.format() != r.format() || e.bytes() != r.bytes() || e.error() != r.error())
 			continue;
-		if (HaveIntersectingBoundingBoxes(e.position(), r.position()) ||
-			IsInside(Center(e.position()), r.position()) || IsInside(Center(r.position()), e.position()))
+		if (BarcodesAtSameLocation(e.position(), r.position()))
 			return true;
-		// Same physical barcode component (e.g., Pass-1 found a single 1D scanline near bottom
-		// of the bars while ROI found a scanline near top, or Pass-1 found top rows of a PDF417)
-		if (PointInsideROICore(Center(e.position()), roi))
+		// Same physical single-label ROI core (for stacked labels, SplitStackedBands gives each label
+		// its own tight coreHalfV so margin=4 px never reaches across an 8-30 px inter-label gap!)
+		if (PointInsideROICore(Center(e.position()), roi, 4.0f) && PointInsideROICore(Center(r.position()), roi, 4.0f))
 			return true;
 	}
 	return false;
@@ -630,14 +640,28 @@ static bool IsDuplicateInList(const Barcodes& list, const Barcode& r, const ROIC
 
 static bool AlreadyCoveredByExisting(const ROICandidate& roi, const Barcodes& existing)
 {
-	PointI center{static_cast<int>(std::lround(roi.cx)), static_cast<int>(std::lround(roi.cy))};
+	const float ca = std::cos(roi.angleRad);
+	const float sa = std::sin(roi.angleRad);
 	for (const auto& b : existing) {
 		const auto& p = b.position();
-		int minX = std::min({p[0].x, p[1].x, p[2].x, p[3].x}) - 10;
-		int maxX = std::max({p[0].x, p[1].x, p[2].x, p[3].x}) + 10;
-		int minY = std::min({p[0].y, p[1].y, p[2].y, p[3].y}) - 10;
-		int maxY = std::max({p[0].y, p[1].y, p[2].y, p[3].y}) + 10;
-		if (center.x >= minX && center.x <= maxX && center.y >= minY && center.y <= maxY)
+		float minU = 1e9f, maxU = -1e9f, minV = 1e9f, maxV = -1e9f;
+		for (int i = 0; i < 4; ++i) {
+			const float dx = float(p[i].x) - roi.cx;
+			const float dy = float(p[i].y) - roi.cy;
+			const float u = dx * ca + dy * sa;
+			const float v = -dx * sa + dy * ca;
+			minU = std::min(minU, u);
+			maxU = std::max(maxU, u);
+			minV = std::min(minV, v);
+			maxV = std::max(maxV, v);
+		}
+		const float midU = 0.5f * (minU + maxU);
+		const float midV = 0.5f * (minV + maxV);
+		const float spanU = maxU - minU;
+		// Only treat the whole ROI as covered if an existing barcode sits centered inside it
+		// and spans most of its width (never skips a 2-label stacked ROI when only 1 label was read!)
+		if (std::abs(midU) <= roi.coreHalfU * 0.45f && std::abs(midV) <= roi.coreHalfV * 0.35f &&
+			spanU >= roi.coreHalfU * 0.90f)
 			return true;
 	}
 	return false;
@@ -794,22 +818,32 @@ static Image UnsharpMaskROI(const ImageView& src, int radius = 2, float amount =
 	return dst;
 }
 
-// Build a sharpness-weighted composite 1D barcode image to defeat partial blur / local smudges
-static Image SharpnessComposite1DROI(const ImageView& src, bool deconvolve1D = false)
+// Build a sharpness-weighted composite 1D barcode image to defeat partial blur / local smudges.
+// Outputs the actual vertical span [outY0, outY1] in src coordinates so decoded positions map accurately.
+static Image SharpnessComposite1DROI(const ImageView& src, int& outY0, int& outY1, bool deconvolve1D = false)
 {
 	const int w = src.width();
 	const int h = src.height();
+	outY0 = 0;
+	outY1 = 0;
 	if (w < 32 || h < 16)
 		return {};
 
 	std::vector<float> sharp(static_cast<size_t>(w) * h, 0.0f);
+	std::vector<float> rowG(h, 0.0f);
+	float maxRowG = 0.0f;
 	for (int y = 0; y < h; ++y) {
 		const uint8_t* r = src.data(0, y);
 		float* s = sharp.data() + static_cast<size_t>(y) * w;
+		int64_t rg = 0;
 		for (int x = 1; x < w - 1; ++x) {
-			float gx = float(int(r[x + 1]) - int(r[x - 1]));
-			s[x] = gx * gx;
+			int agx = std::abs(int(r[x + 1]) - int(r[x - 1]));
+			rg += agx;
+			s[x] = float(agx * agx);
 		}
+		rowG[y] = float(rg) / float(w);
+		if (rowG[y] > maxRowG)
+			maxRowG = rowG[y];
 	}
 
 	std::vector<float> smoothSharp(static_cast<size_t>(w) * h, 0.0f);
@@ -829,9 +863,33 @@ static Image SharpnessComposite1DROI(const ImageView& src, bool deconvolve1D = f
 		}
 	}
 
-	const int yBeg = h / 5;
-	const int yEnd = std::max(yBeg + 1, h - h / 5);
+	// Locate the actual active barcode vertical band in src (fallback to central 60%)
+	int yBeg = h / 5;
+	int yEnd = std::max(yBeg + 1, h - h / 5);
+	if (maxRowG >= 5.0f) {
+		const float thr = maxRowG * 0.50f;
+		int bestS = 0, bestE = 0, curS = -1;
+		for (int y = 0; y < h; ++y) {
+			if (rowG[y] >= thr) {
+				if (curS < 0)
+					curS = y;
+				if (y - curS + 1 > bestE - bestS) {
+					bestS = curS;
+					bestE = y + 1;
+				}
+			} else {
+				curS = -1;
+			}
+		}
+		if (bestE - bestS >= 6) {
+			const int trim = std::min(2, (bestE - bestS) / 8);
+			yBeg = bestS + trim;
+			yEnd = bestE - trim;
+		}
+	}
 	const int yMid = (yBeg + yEnd) / 2;
+	outY0 = yBeg;
+	outY1 = std::max(yBeg + 1, yEnd - 1);
 
 	// Estimate any small residual skew (dx per pixel of dy) between top and bottom halves of the ROI
 	// so rows align cleanly when compositing across partially blurred regions!
@@ -1240,14 +1298,10 @@ static Image DespeckleROI(const ImageView& src, int& fixedCount)
 // Detect dark-background (inverted) sticker inside an ROI even when outer ROI padding touches a bright white page
 static bool IsLikelyInvertedSticker(const ImageView& crop, uint8_t outerBorderLum)
 {
-	if (outerBorderLum < 120)
-		return true;
 	const int w = crop.width();
 	const int h = crop.height();
 	if (w < 24 || h < 24)
-		return false;
-	// Check the left/right/top/bottom quiet-zone bands inside the ROI (10%..20% from edges)
-	// AND the overall dark pixel ratio inside the inner 80% of the crop.
+		return outerBorderLum < 100;
 	int dark = 0, total = 0;
 	const int x0 = w / 10, x1 = w - w / 10;
 	const int y0 = h / 10, y1 = h - h / 10;
@@ -1259,7 +1313,10 @@ static bool IsLikelyInvertedSticker(const ImageView& crop, uint8_t outerBorderLu
 			++total;
 		}
 	}
-	return total > 0 && dark * 100 > total * 48;
+	if (total == 0)
+		return false;
+	const int darkPct = (dark * 100) / total;
+	return (outerBorderLum < 100 && darkPct >= 45) || darkPct >= 58;
 }
 
 #ifdef ZXING_ENABLE_1D
@@ -1589,20 +1646,31 @@ static bool DecodeCode128BandOneDir(const float* col, int w, const Code128PSFTem
 		if (ec0 < 0.62f)
 			continue;
 
-		// Verify quiet zones on left & right of barcode
+		// Verify quiet zones on left & right of barcode (must exist, be bright, and have no dark bar inside)
+		if (xL0 < 1.5f * m0 || xR0 > float(w - 1) - 1.5f * m0)
+			continue;
 		const int qL0 = std::max(0, static_cast<int>(std::floor(xL0 - 3.5f * m0)));
-		const int qL1 = std::max(qL0 + 1, static_cast<int>(std::floor(xL0 - 0.5f * m0)));
-		const int qR0 = std::min(w - 1, static_cast<int>(std::ceil(xR0 + 0.5f * m0)));
+		const int qL1 = std::max(qL0 + 1, static_cast<int>(std::floor(xL0 - 0.8f * m0)));
+		const int qR0 = std::min(w - 1, static_cast<int>(std::ceil(xR0 + 0.8f * m0)));
 		const int qR1 = std::min(w, static_cast<int>(std::ceil(xR0 + 3.5f * m0)));
-		if (qL1 > qL0 && qR1 > qR0) {
+		if (qL1 <= qL0 || qR1 <= qR0)
+			continue;
+		{
 			float mL = 0.0f, mR = 0.0f;
-			for (int x = qL0; x < qL1; ++x)
+			float minL = 255.0f, minR = 255.0f;
+			for (int x = qL0; x < qL1; ++x) {
 				mL += col[x];
-			for (int x = qR0; x < qR1; ++x)
+				minL = std::min(minL, col[x]);
+			}
+			for (int x = qR0; x < qR1; ++x) {
 				mR += col[x];
+				minR = std::min(minR, col[x]);
+			}
 			mL /= (qL1 - qL0);
 			mR /= (qR1 - qR0);
-			if (mL < lo + 0.55f * (hi - lo) || mR < lo + 0.55f * (hi - lo))
+			const float minMean = lo + 0.78f * (hi - lo);
+			const float minPx = lo + 0.45f * (hi - lo);
+			if (mL < minMean || mR < minMean || minL < minPx || minR < minPx)
 				continue;
 		}
 
@@ -1684,7 +1752,7 @@ static Barcodes DecodeCode128MatchedFilterROI(const ImageView& src, int minLineC
 	if (w < 48 || h < 12)
 		return {};
 
-	// 1. Find the active barcode vertical row range (excludes human-readable text underneath!)
+	// 1. Find ALL active barcode vertical bands (excludes human-readable text & handles stacked labels!)
 	std::vector<float> rowG(h, 0.0f);
 	float maxRowG = 0.0f;
 	for (int y = 0; y < h; ++y) {
@@ -1700,146 +1768,419 @@ static Barcodes DecodeCode128MatchedFilterROI(const ImageView& src, int minLineC
 		return {};
 
 	const float thr = maxRowG * 0.55f;
-	int bestS = 0, bestE = 0, curS = -1;
+	struct BandRange { int s, e; };
+	std::vector<BandRange> bands;
+	int curS = -1, gap = 0;
 	for (int y = 0; y < h; ++y) {
 		if (rowG[y] >= thr) {
 			if (curS < 0)
 				curS = y;
-			if (y - curS + 1 > bestE - bestS) {
-				bestS = curS;
-				bestE = y + 1;
-			}
-		} else {
-			curS = -1;
-		}
-	}
-	int bandH = bestE - bestS;
-	if (bandH < 8)
-		return {};
-	const int trim = std::min(2, bandH / 8);
-	const int y0 = bestS + trim;
-	const int y1 = bestE - trim;
-	bandH = y1 - y0;
-	if (bandH < 6)
-		return {};
-	const int yMid = (y0 + y1) / 2;
-
-	// 2. Fine sub-pixel skew alignment across [y0..y1]
-	float bestSlope = 0.0f;
-	{
-		ZX_THREAD_LOCAL std::vector<float> prof;
-		prof.resize(w);
-		double bestE2 = -1.0;
-		for (int k = -10; k <= 10; ++k) {
-			const float sl = k * 0.005f;
-			std::fill(prof.begin(), prof.end(), 0.0f);
-			for (int y = y0; y < y1; y += 2) {
-				const uint8_t* r = src.data(0, y);
-				const float sh = (y - yMid) * sl;
-				for (int x = 2; x < w - 2; ++x) {
-					float fx = std::clamp(x + sh, 0.0f, float(w - 1));
-					int ix = std::min(static_cast<int>(fx), w - 2);
-					float t = fx - ix;
-					prof[x] += r[ix] + t * (r[ix + 1] - r[ix]);
-				}
-			}
-			double e = 0.0;
-			for (int x = 2; x < w - 3; ++x) {
-				double d = double(prof[x + 1] - prof[x]);
-				e += d * d;
-			}
-			if (e > bestE2) {
-				bestE2 = e;
-				bestSlope = sl;
+			gap = 0;
+		} else if (curS >= 0) {
+			++gap;
+			if (gap >= 2) {
+				int endY = y - gap + 1;
+				if (endY - curS >= 8)
+					bands.push_back({curS, endY});
+				curS = -1;
+				gap = 0;
 			}
 		}
 	}
+	if (curS >= 0) {
+		int endY = h - gap;
+		if (endY - curS >= 8)
+			bands.push_back({curS, endY});
+	}
+	if (bands.empty())
+		return {};
 
-	// 3. Build DISJOINT vertical bands (2 disjoint halves first for max SNR; fall back to 3 disjoint thirds if tall & damaged)
 	static const Code128PSFTemplates tpl;
 	const int reqMatches = std::max(2, minLineCount);
+	Barcodes allOut;
 
-	auto tryDisjointBands = [&](int nBands, int& hitCountOut) -> Barcodes {
-		hitCountOut = 0;
-		if (nBands < reqMatches)
-			return {};
-		std::vector<float> col(w), revCol(w);
-		std::vector<BandDecodeResult> hits;
-		hits.reserve(nBands);
-		for (int b = 0; b < nBands; ++b) {
-			const int by0 = y0 + (b * bandH) / nBands;
-			const int by1 = y0 + ((b + 1) * bandH) / nBands;
-			const int cnt = std::max(1, by1 - by0);
-			for (int x = 0; x < w; ++x) {
-				float sum = 0.0f;
-				for (int y = by0; y < by1; ++y) {
+	for (const auto& band : bands) {
+		int bandH = band.e - band.s;
+		if (bandH < 8)
+			continue;
+		const int trim = std::min(2, bandH / 8);
+		const int y0 = band.s + trim;
+		const int y1 = band.e - trim;
+		bandH = y1 - y0;
+		if (bandH < 6)
+			continue;
+		const int yMid = (y0 + y1) / 2;
+
+		// 2. Fine sub-pixel skew alignment across [y0..y1]
+		float bestSlope = 0.0f;
+		{
+			ZX_THREAD_LOCAL std::vector<float> prof;
+			prof.resize(w);
+			double bestE2 = -1.0;
+			for (int k = -10; k <= 10; ++k) {
+				const float sl = k * 0.005f;
+				std::fill(prof.begin(), prof.end(), 0.0f);
+				for (int y = y0; y < y1; y += 2) {
 					const uint8_t* r = src.data(0, y);
-					float fx = std::clamp(x + (y - yMid) * bestSlope, 0.0f, float(w - 1));
-					int ix = std::min(static_cast<int>(fx), w - 2);
-					float t = fx - ix;
-					sum += r[ix] + t * (r[ix + 1] - r[ix]);
+					const float sh = (y - yMid) * sl;
+					for (int x = 2; x < w - 2; ++x) {
+						float fx = std::clamp(x + sh, 0.0f, float(w - 1));
+						int ix = std::min(static_cast<int>(fx), w - 2);
+						float t = fx - ix;
+						prof[x] += r[ix] + t * (r[ix + 1] - r[ix]);
+					}
 				}
-				col[x] = sum / float(cnt);
-			}
-			BandDecodeResult br;
-			if (DecodeCode128BandOneDir(col.data(), w, tpl, br)) {
-				br.reversed = false;
-				hits.push_back(std::move(br));
-			} else {
-				for (int x = 0; x < w; ++x)
-					revCol[x] = col[w - 1 - x];
-				if (DecodeCode128BandOneDir(revCol.data(), w, tpl, br)) {
-					br.reversed = true;
-					float origXL = float(w - 1) - br.xR;
-					float origXR = float(w - 1) - br.xL;
-					br.xL = origXL;
-					br.xR = origXR;
-					hits.push_back(std::move(br));
+				double e = 0.0;
+				for (int x = 2; x < w - 3; ++x) {
+					double d = double(prof[x + 1] - prof[x]);
+					e += d * d;
+				}
+				if (e > bestE2) {
+					bestE2 = e;
+					bestSlope = sl;
 				}
 			}
 		}
-		hitCountOut = Size(hits);
-		for (size_t i = 0; i < hits.size(); ++i) {
-			int matches = 1;
-			for (size_t j = i + 1; j < hits.size(); ++j) {
-				if (hits[j].reversed == hits[i].reversed && hits[j].codes == hits[i].codes)
-					++matches;
-			}
-			if (matches >= reqMatches) {
-				std::string txt;
-				SymbologyIdentifier symId;
-				if (!DecodeCode128RawCodesToText(hits[i].codes, txt, symId))
-					continue;
-				int xStart = std::clamp(static_cast<int>(std::lround(hits[i].xL)), 0, w - 1);
-				int xStop = std::clamp(static_cast<int>(std::lround(hits[i].xR)), 0, w - 1);
-				if (hits[i].reversed)
-					std::swap(xStart, xStop);
-				BarcodeData bd = LinearBarcode(BarcodeFormat::Code128, txt, yMid, xStart, xStop, symId);
-				bd.lineCount = matches;
-				bd.position = {PointI{xStart, y0}, PointI{xStop, y0}, PointI{xStop, y1}, PointI{xStart, y1}};
-				if (hits[i].reversed)
-					bd.position = {PointI{xStop, y1}, PointI{xStart, y1}, PointI{xStart, y0}, PointI{xStop, y0}};
-				Barcodes out;
-				out.emplace_back(std::move(bd));
-				return out;
-			}
-		}
-		return {};
-	};
 
-	int hits2 = 0;
-	if (auto res = tryDisjointBands(2, hits2); !res.empty())
-		return res;
-	if (hits2 >= 1 && bandH >= 15) {
-		int hits3 = 0;
-		if (auto res = tryDisjointBands(3, hits3); !res.empty())
-			return res;
+		// 3. Build DISJOINT vertical bands (2 disjoint halves first for max SNR; fall back to 3 disjoint thirds if tall & damaged)
+		auto tryDisjointBands = [&](int nBands, int& hitCountOut) -> Barcodes {
+			hitCountOut = 0;
+			if (nBands < reqMatches)
+				return {};
+			std::vector<float> col(w), revCol(w);
+			std::vector<BandDecodeResult> hits;
+			hits.reserve(nBands);
+			for (int b = 0; b < nBands; ++b) {
+				const int by0 = y0 + (b * bandH) / nBands;
+				const int by1 = y0 + ((b + 1) * bandH) / nBands;
+				const int cnt = std::max(1, by1 - by0);
+				for (int x = 0; x < w; ++x) {
+					float sum = 0.0f;
+					for (int y = by0; y < by1; ++y) {
+						const uint8_t* r = src.data(0, y);
+						float fx = std::clamp(x + (y - yMid) * bestSlope, 0.0f, float(w - 1));
+						int ix = std::min(static_cast<int>(fx), w - 2);
+						float t = fx - ix;
+						sum += r[ix] + t * (r[ix + 1] - r[ix]);
+					}
+					col[x] = sum / float(cnt);
+				}
+				BandDecodeResult br;
+				if (DecodeCode128BandOneDir(col.data(), w, tpl, br)) {
+					br.reversed = false;
+					hits.push_back(std::move(br));
+				} else {
+					for (int x = 0; x < w; ++x)
+						revCol[x] = col[w - 1 - x];
+					if (DecodeCode128BandOneDir(revCol.data(), w, tpl, br)) {
+						br.reversed = true;
+						float origXL = float(w - 1) - br.xR;
+						float origXR = float(w - 1) - br.xL;
+						br.xL = origXL;
+						br.xR = origXR;
+						hits.push_back(std::move(br));
+					}
+				}
+			}
+			hitCountOut = Size(hits);
+			for (size_t i = 0; i < hits.size(); ++i) {
+				int matches = 1;
+				for (size_t j = i + 1; j < hits.size(); ++j) {
+					if (hits[j].reversed == hits[i].reversed && hits[j].codes == hits[i].codes)
+						++matches;
+				}
+				if (matches >= reqMatches) {
+					std::string txt;
+					SymbologyIdentifier symId;
+					if (!DecodeCode128RawCodesToText(hits[i].codes, txt, symId))
+						continue;
+					int xStart = std::clamp(static_cast<int>(std::lround(hits[i].xL)), 0, w - 1);
+					int xStop = std::clamp(static_cast<int>(std::lround(hits[i].xR)), 0, w - 1);
+					if (hits[i].reversed)
+						std::swap(xStart, xStop);
+					BarcodeData bd = LinearBarcode(BarcodeFormat::Code128, txt, yMid, xStart, xStop, symId);
+					bd.lineCount = matches;
+					bd.passCount = matches;
+					bd.position = {PointI{xStart, y0}, PointI{xStop, y0}, PointI{xStop, y1}, PointI{xStart, y1}};
+					if (hits[i].reversed)
+						bd.position = {PointI{xStop, y1}, PointI{xStart, y1}, PointI{xStart, y0}, PointI{xStop, y0}};
+					Barcodes out;
+					out.emplace_back(std::move(bd));
+					return out;
+				}
+			}
+			return {};
+		};
+
+		int hits2 = 0;
+		if (auto res = tryDisjointBands(2, hits2); !res.empty()) {
+			allOut.push_back(std::move(res.front()));
+		} else if (hits2 >= 1 && bandH >= 15) {
+			int hits3 = 0;
+			if (auto res = tryDisjointBands(3, hits3); !res.empty())
+				allOut.push_back(std::move(res.front()));
+		}
 	}
-	return {};
+	return allOut;
 }
 #endif
 
+static inline int PopCount16(uint16_t m)
+{
+	int c = 0;
+	while (m) {
+		m &= uint16_t(m - 1);
+		++c;
+	}
+	return c;
+}
+
+static inline bool IsLinearFormat(BarcodeFormat f)
+{
+	return (f & BarcodeFormat::AllLinear);
+}
+
+static bool IsStrongRSBarcode(const Barcode& b)
+{
+	const auto f = b.format();
+	if (f == BarcodeFormat::PDF417) {
+		auto uec = b.extra("UEC");
+		return uec.empty() || std::strtof(uec.c_str(), nullptr) >= 0.15f;
+	}
+	return (f & (BarcodeFormat::QRCode | BarcodeFormat::DataMatrix | BarcodeFormat::Aztec | BarcodeFormat::MaxiCode |
+				 BarcodeFormat::MicroPDF417 | BarcodeFormat::CompactPDF417));
+}
+
+// Split an anisotropic non-stacked ROI crop vertically when it contains 2+ distinct stacked barcode bands
+// separated by a horizontal white quiet-zone gap (e.g. stacked labels 8-30 px apart tilted 20-35 deg).
+static std::vector<ROICandidate> SplitStackedBands(const ImageView& crop, const ROICandidate& roi)
+{
+	const int w = crop.width(), h = crop.height();
+	if (w < 48 || h < 36)
+		return {};
+
+	std::vector<float> rowG(h, 0.0f);
+	float maxRowG = 0.0f;
+	for (int y = 0; y < h; ++y) {
+		const uint8_t* r = crop.data(0, y);
+		int64_t g = 0;
+		for (int x = 1; x < w - 1; ++x)
+			g += std::abs(int(r[x + 1]) - int(r[x - 1]));
+		rowG[y] = float(g) / float(w);
+		if (rowG[y] > maxRowG)
+			maxRowG = rowG[y];
+	}
+	if (maxRowG < 6.0f)
+		return {};
+
+	const float hiThr = maxRowG * 0.30f;
+	const float loThr = maxRowG * 0.22f;
+	struct Band { int s, e; float peak; };
+	std::vector<Band> bands;
+	int curS = -1, gap = 0;
+	float curPeak = 0.0f;
+	for (int y = 0; y < h; ++y) {
+		if (rowG[y] >= (curS < 0 ? hiThr : loThr)) {
+			if (curS < 0) {
+				curS = y;
+				curPeak = rowG[y];
+			} else {
+				curPeak = std::max(curPeak, rowG[y]);
+			}
+			gap = 0;
+		} else if (curS >= 0) {
+			++gap;
+			if (gap >= 4) {
+				int endY = y - gap + 1;
+				if (endY - curS >= 10 && curPeak >= maxRowG * 0.40f)
+					bands.push_back({curS, endY, curPeak});
+				curS = -1;
+				gap = 0;
+				curPeak = 0.0f;
+			}
+		}
+	}
+	if (curS >= 0) {
+		int endY = h - gap;
+		if (endY - curS >= 10 && curPeak >= maxRowG * 0.40f)
+			bands.push_back({curS, endY, curPeak});
+	}
+
+	if (bands.size() < 2)
+		return {};
+
+	const float ca = std::cos(roi.angleRad);
+	const float sa = std::sin(roi.angleRad);
+	const float halfH = h * 0.5f;
+	std::vector<ROICandidate> subRois;
+	subRois.reserve(bands.size());
+	for (const auto& b : bands) {
+		const float bandH = float(b.e - b.s);
+		const float midV = 0.5f * (b.s + b.e) - halfH;
+		ROICandidate sub = roi;
+		sub.cx = roi.cx - midV * sa;
+		sub.cy = roi.cy + midV * ca;
+		sub.coreHalfV = bandH * 0.5f;
+		// Keep padding tight enough not to swallow the neighboring label when gap is 8-12 px
+		const float padV = std::clamp(bandH * 0.25f, 8.0f, 20.0f);
+		sub.halfV = bandH * 0.5f + padV;
+		subRois.push_back(sub);
+	}
+	return subRois;
+}
+
 } // namespace
+
+bool BarcodesAtSameLocation(const Position& a, const Position& b)
+{
+	auto quadFrame = [](const Position& p, float& ux, float& uy, float& lenU, float& thickV) -> bool {
+		float dx = float(p[1].x - p[0].x);
+		float dy = float(p[1].y - p[0].y);
+		lenU = std::hypot(dx, dy);
+		if (lenU < 1e-3f) {
+			dx = float(p[2].x - p[3].x);
+			dy = float(p[2].y - p[3].y);
+			lenU = std::hypot(dx, dy);
+		}
+		if (lenU < 1e-3f)
+			return false;
+		ux = dx / lenU;
+		uy = dy / lenU;
+		const float vx = -uy, vy = ux;
+		float minV = 1e9f, maxV = -1e9f;
+		for (int i = 0; i < 4; ++i) {
+			float v = p[i].x * vx + p[i].y * vy;
+			minV = std::min(minV, v);
+			maxV = std::max(maxV, v);
+		}
+		thickV = maxV - minV;
+		return true;
+	};
+
+	float uxA = 1, uyA = 0, lenA = 0, thickA = 0;
+	float uxB = 1, uyB = 0, lenB = 0, thickB = 0;
+	if (!quadFrame(a, uxA, uyA, lenA, thickA) || !quadFrame(b, uxB, uyB, lenB, thickB))
+		return HaveIntersectingBoundingBoxes(a, b);
+
+	auto project = [](const Position& p, float ax, float ay, float& lo, float& hi) {
+		lo = 1e9f;
+		hi = -1e9f;
+		for (int i = 0; i < 4; ++i) {
+			float d = p[i].x * ax + p[i].y * ay;
+			lo = std::min(lo, d);
+			hi = std::max(hi, d);
+		}
+	};
+
+	// 1. Separating Axis Theorem (SAT) on oriented quads (inflating degenerate 0-height 1D lines by 1.5 px)
+	const float axes[4][2] = {{uxA, uyA}, {-uyA, uxA}, {uxB, uyB}, {-uyB, uxB}};
+	bool satIntersect = true;
+	for (const auto& ax : axes) {
+		float loA, hiA, loB, hiB;
+		project(a, ax[0], ax[1], loA, hiA);
+		project(b, ax[0], ax[1], loB, hiB);
+		if (hiA - loA < 3.0f) {
+			loA -= 1.5f;
+			hiA += 1.5f;
+		}
+		if (hiB - loB < 3.0f) {
+			loB -= 1.5f;
+			hiB += 1.5f;
+		}
+		if (hiA < loB || hiB < loA) {
+			satIntersect = false;
+			break;
+		}
+	}
+	if (satIntersect)
+		return true;
+
+	// 2. Two thin parallel 1D strips from nearby scanlines of the SAME barcode (strictly < 8 px gap so stacked labels stay distinct!)
+	if (thickA <= 30.0f && thickB <= 30.0f && std::abs(uxA * uyB - uyA * uxB) < 0.22f) {
+		float loUA, hiUA, loUB, hiUB;
+		project(a, uxA, uyA, loUA, hiUA);
+		project(b, uxA, uyA, loUB, hiUB);
+		const float overlapU = std::min(hiUA, hiUB) - std::max(loUA, loUB);
+		const float minLenU = std::max(1.0f, std::min(hiUA - loUA, hiUB - loUB));
+		if (overlapU >= 0.50f * minLenU) {
+			float loVA, hiVA, loVB, hiVB;
+			project(a, -uyA, uxA, loVA, hiVA);
+			project(b, -uyA, uxA, loVB, hiVB);
+			const float gapV = std::max(0.0f, std::max(loVA - hiVB, loVB - hiVA));
+			if (gapV <= 4.0f)
+				return true;
+		}
+	}
+	return false;
+}
+
+void ResolveLocationConflicts(Barcodes& list)
+{
+	const size_t n = list.size();
+	if (n < 2)
+		return;
+
+	auto clearlyBeats = [](const Barcode& strong, const Barcode& weak) -> bool {
+		if (bool(strong.error()) != bool(weak.error()))
+			return !strong.error();
+		if (IsStrongRSBarcode(strong) && IsLinearFormat(weak.format()) && weak.d->passCount <= 1 && weak.d->lineCount <= 4)
+			return true;
+		if (IsLinearFormat(strong.format()) && IsLinearFormat(weak.format())) {
+			if (strong.d->passCount >= 3 && strong.d->passCount >= weak.d->passCount + 2 &&
+				strong.d->lineCount >= weak.d->lineCount)
+				return true;
+			if (strong.d->lineCount >= std::max(8, weak.d->lineCount * 3) && strong.d->passCount >= weak.d->passCount)
+				return true;
+		}
+		return false;
+	};
+
+	std::vector<uint8_t> drop(n, 0);
+	for (size_t i = 0; i < n; ++i) {
+		for (size_t j = i + 1; j < n; ++j) {
+			if (!BarcodesAtSameLocation(list[i].position(), list[j].position()))
+				continue;
+
+			const auto& a = list[i];
+			const auto& b = list[j];
+			if (a.format() == b.format() && a.bytes() == b.bytes() && a.error() == b.error()) {
+				// Agreeing duplicate: keep the stronger one and merge evidence counts
+				if (!drop[i] && !drop[j]) {
+					const bool aBetter = (a.d->passCount > b.d->passCount) ||
+										 (a.d->passCount == b.d->passCount && a.d->lineCount >= b.d->lineCount);
+					if (aBetter) {
+						list[i].d->passCount = std::max(a.d->passCount, b.d->passCount);
+						list[i].d->lineCount = std::max(a.d->lineCount, b.d->lineCount);
+						drop[j] = 1;
+					} else {
+						list[j].d->passCount = std::max(a.d->passCount, b.d->passCount);
+						list[j].d->lineCount = std::max(a.d->lineCount, b.d->lineCount);
+						drop[i] = 1;
+					}
+				}
+				continue;
+			}
+
+			// Different texts at the same physical location: conflict!
+			if (clearlyBeats(a, b)) {
+				drop[j] = 1;
+			} else if (clearlyBeats(b, a)) {
+				drop[i] = 1;
+			} else {
+				drop[i] = 1;
+				drop[j] = 1;
+			}
+		}
+	}
+
+	Barcodes kept;
+	kept.reserve(n);
+	for (size_t i = 0; i < n; ++i) {
+		if (!drop[i])
+			kept.push_back(std::move(list[i]));
+	}
+	list = std::move(kept);
+}
 
 Barcodes DetectAndReadDeskewedROIs(const ImageView& lumIv, const ReaderOptions& opts,
 								   const MultiFormatReader& /*fullReader*/, const Barcodes& existing,
@@ -1866,8 +2207,12 @@ Barcodes DetectAndReadDeskewedROIs(const ImageView& lumIv, const ReaderOptions& 
 	const auto effStackedFormats = intersectFormats(stackedFormats);
 	const auto effIsoFormats = intersectFormats(isoFormats);
 
+	const uint8_t roiMaxSymbols = static_cast<uint8_t>(std::clamp(maxAdditionalSymbols, 1, 8));
+	const uint8_t baseMinLines = std::max<uint8_t>(1, opts.minLineCount());
+	const uint8_t up2xMinLines = static_cast<uint8_t>(std::min<int>(255, int(std::max<uint8_t>(2, baseMinLines)) * 2));
+
 	ReaderOptions anisoOpts = opts;
-	anisoOpts.formats(effAnisoFormats).tryDownscale(false).tryRotate(false).maxNumberOfSymbols(1);
+	anisoOpts.formats(effAnisoFormats).tryDownscale(false).tryRotate(false).maxNumberOfSymbols(roiMaxSymbols);
 	std::unique_ptr<MultiFormatReader> anisoReader;
 	if (!effAnisoFormats.empty())
 		anisoReader = std::make_unique<MultiFormatReader>(anisoOpts);
@@ -1879,141 +2224,397 @@ Barcodes DetectAndReadDeskewedROIs(const ImageView& lumIv, const ReaderOptions& 
 		anisoFastReader = std::make_unique<MultiFormatReader>(anisoFastOpts);
 
 	ReaderOptions linearFastOpts = opts;
-	linearFastOpts.formats(effLinearFormats).tryDownscale(false).tryRotate(false).tryHarder(false).maxNumberOfSymbols(1);
+	linearFastOpts.formats(effLinearFormats).tryDownscale(false).tryRotate(false).tryHarder(false).maxNumberOfSymbols(roiMaxSymbols);
 	std::unique_ptr<MultiFormatReader> linearFastReader;
 	if (!effLinearFormats.empty())
 		linearFastReader = std::make_unique<MultiFormatReader>(linearFastOpts);
 
+	// 2x-upscaled readers require 2x lineCount so we count distinct SOURCE rows!
+	ReaderOptions upAnisoOpts = anisoOpts;
+	upAnisoOpts.minLineCount(up2xMinLines);
+	std::unique_ptr<MultiFormatReader> upAnisoReader;
+	if (!effAnisoFormats.empty())
+		upAnisoReader = std::make_unique<MultiFormatReader>(upAnisoOpts);
+
+	ReaderOptions upLinearFastOpts = linearFastOpts;
+	upLinearFastOpts.minLineCount(up2xMinLines);
+	std::unique_ptr<MultiFormatReader> upLinearFastReader;
+	if (!effLinearFormats.empty())
+		upLinearFastReader = std::make_unique<MultiFormatReader>(upLinearFastOpts);
+
 	ReaderOptions stackedOpts = opts;
-	stackedOpts.formats(effStackedFormats).tryDownscale(false).tryRotate(false).maxNumberOfSymbols(1);
+	stackedOpts.formats(effStackedFormats).tryDownscale(false).tryRotate(false).maxNumberOfSymbols(roiMaxSymbols);
 	std::unique_ptr<MultiFormatReader> stackedReader;
 	if (!effStackedFormats.empty())
 		stackedReader = std::make_unique<MultiFormatReader>(stackedOpts);
 
 	ReaderOptions isoOpts = opts;
-	isoOpts.formats(effIsoFormats).tryDownscale(false).maxNumberOfSymbols(1);
+	isoOpts.formats(effIsoFormats).tryDownscale(false).maxNumberOfSymbols(roiMaxSymbols);
 	std::unique_ptr<MultiFormatReader> isoReader;
 	if (!effIsoFormats.empty())
 		isoReader = std::make_unique<MultiFormatReader>(isoOpts);
 
 	// Fast 2D reader for secondary fallback passes (Pass 2b/4/5): skips redundant maxError=1 + 2-FP QR retries
 	ReaderOptions isoFastOpts = opts;
-	isoFastOpts.formats(effIsoFormats).tryDownscale(true).maxNumberOfSymbols(1);
+	isoFastOpts.formats(effIsoFormats).tryDownscale(true).maxNumberOfSymbols(roiMaxSymbols);
 	std::unique_ptr<MultiFormatReader> isoFastReader;
 	if (!effIsoFormats.empty())
 		isoFastReader = std::make_unique<MultiFormatReader>(isoFastOpts);
 
+	enum class PassFamily : uint8_t
+	{
+		GlobalHist = 0, // HybridBinarizer & GlobalHistogramBinarizer share identical 1D getPatternRow()!
+		LocalAdapt = 1,
+		Despeckle = 2,
+		Dewarp = 3,
+		Composite = 4,
+		Unsharp = 5,
+		Upscale2x = 6,
+		MatchedFilter = 7,
+		Downscale2x = 8,
+	};
+
+	struct LinearVote
+	{
+		Barcode best;
+		uint16_t familyMask = 0;
+		int maxLineCount = 0;
+		int mfBands = 0;
+	};
+	struct LinearCluster
+	{
+		Position anchor;
+		float roiMinX = 0, roiMaxX = 0;
+		float roiMinY = 0, roiMaxY = 0;
+		std::vector<LinearVote> votes;
+	};
+
 	Barcodes found;
 	int remaining = maxAdditionalSymbols;
 
-	auto acceptResults = [&](Barcodes&& rs, const ROICandidate& roi, int roiW, int roiH, bool inverted, float scaleFromRoi = 1.0f) {
-		bool added = false;
-		for (auto& r : rs) {
-			// Guard against Reed-Solomon miscorrection on warped/sheared PDF417 ROI fallbacks when 100% of EC capacity is exhausted (UEC == 0.00)
-			if (r.format() == BarcodeFormat::PDF417) {
-				auto uec = r.extra("UEC");
-				if (!uec.empty() && std::strtof(uec.c_str(), nullptr) <= 0.001f)
-					continue;
-			}
-			r.d->position = MapPositionToFullImage(r.position(), roi, roiW, roiH, scaleFromRoi);
-			if (!IsDuplicateInList(existing, r, roi) && !IsDuplicateInList(found, r, roi)) {
-				r.setReaderOptions(opts);
-				r.d->isInverted = inverted;
-				found.push_back(std::move(r));
-				--remaining;
-				added = true;
-			}
+	auto pushAccepted = [&](Barcode&& r, const ROICandidate& roi) -> bool {
+		if (remaining <= 0)
+			return false;
+		if (!IsDuplicateInList(existing, r, roi) && !IsDuplicateInList(found, r, roi)) {
+			r.setReaderOptions(opts);
+			found.push_back(std::move(r));
+			--remaining;
+			return true;
 		}
-		return added;
+		return false;
 	};
 
-	for (const auto& origRoi : rois) {
+	auto decodeOnePolarity = [&](ROICandidate roi, Image& crop, int roiW, int roiH, uint8_t borderLum,
+								 bool inverted, const MultiFormatReader* primaryReader) -> bool {
 		if (remaining <= 0)
-			break;
+			return false;
 
-		ROICandidate roi = origRoi;
-		if (AlreadyCoveredByExisting(roi, existing) || AlreadyCoveredByExisting(roi, found))
-			continue;
-
-		const MultiFormatReader* primaryReader =
-			roi.isStacked ? stackedReader.get() : (roi.isAnisotropic ? anisoReader.get() : isoReader.get());
-		if (!primaryReader)
-			continue;
-
-		int roiW = 0, roiH = 0;
-		uint8_t borderLum = 240;
-		Image crop = WarpROI(lumIv, roi, roiW, roiH, borderLum);
-
-		// Reject text paragraphs & non-barcode clutter before running readers
-		if (roi.isAnisotropic && !PassesAnisotropicBarcodeCheck(crop, roi.isStacked))
-			continue;
+		Image invBuf;
+		ImageView workCrop = crop;
+		if (inverted) {
+			invBuf = InvertGrayROI(crop);
+			workCrop = invBuf;
+		}
 
 		// For thin 1D ROIs (roiH <= 140), use pure linearFastReader in fallback passes so PDF417 never triggers
 		// a full-ROI 2D Sauvola integral image (getBlackMatrix) on thin 1D/text strips!
 		const MultiFormatReader* fastAniso =
 			roi.isStacked ? nullptr : ((roiH <= 140 && linearFastReader) ? linearFastReader.get() : anisoFastReader.get());
+		const MultiFormatReader* upFastAniso =
+			roi.isStacked ? nullptr : ((roiH <= 140 && upLinearFastReader) ? upLinearFastReader.get() : upAnisoReader.get());
 
-		auto prepareWorkCrop = [&](const Image& srcCrop, Image& invBuf, bool& isInv) -> ImageView {
-			const bool likelyInv = opts.tryInvert() && IsLikelyInvertedSticker(srcCrop, borderLum);
-			if (likelyInv) {
-				invBuf = InvertGrayROI(srcCrop);
-				isInv = true;
-				return invBuf;
+		// Precompute per-row horizontal gradient once so we can tell if two 1D scanlines inside this crop
+		// belong to the SAME barcode band (no >= 4 px white gap between them) vs two separate stacked labels!
+		std::vector<float> cropRowG(roiH, 0.0f);
+		float cropMaxRowG = 0.0f;
+		auto recomputeCropRowG = [&]() {
+			cropRowG.assign(roiH, 0.0f);
+			cropMaxRowG = 0.0f;
+			for (int y = 0; y < roiH; ++y) {
+				const uint8_t* r = workCrop.data(0, y);
+				int64_t g = 0;
+				for (int x = 1; x < roiW - 1; ++x)
+					g += std::abs(int(r[x + 1]) - int(r[x - 1]));
+				cropRowG[y] = float(g) / float(std::max(1, roiW));
+				if (cropRowG[y] > cropMaxRowG)
+					cropMaxRowG = cropRowG[y];
 			}
-			isInv = false;
-			return srcCrop;
+		};
+		if (roi.isAnisotropic && !roi.isStacked)
+			recomputeCropRowG();
+
+		auto sameCropBand = [&](float minXA, float maxXA, float minYA, float maxYA,
+								float minXB, float maxXB, float minYB, float maxYB) -> bool {
+			const float ovX = std::min(maxXA, maxXB) - std::max(minXA, minXB);
+			const float minSpanX = std::max(1.0f, std::min(maxXA - minXA, maxXB - minXB));
+			if (ovX < 0.50f * minSpanX)
+				return false;
+			if (maxYA >= minYB - 2.0f && maxYB >= minYA - 2.0f)
+				return true;
+			const int gapStart = std::clamp(static_cast<int>(std::floor(std::min(maxYA, maxYB))) + 1, 0, roiH - 1);
+			const int gapEnd = std::clamp(static_cast<int>(std::ceil(std::max(minYA, minYB))) - 1, 0, roiH - 1);
+			if (gapEnd - gapStart + 1 < 4)
+				return true;
+			if (cropMaxRowG < 4.0f)
+				return false;
+			const float lowThr = cropMaxRowG * 0.22f;
+			int whiteStreak = 0;
+			for (int y = gapStart; y <= gapEnd; ++y) {
+				if (cropRowG[y] < lowThr) {
+					if (++whiteStreak >= 4)
+						return false; // real white quiet-zone gap between two stacked labels!
+				} else {
+					whiteStreak = 0;
+				}
+			}
+			return true;
 		};
 
-		Image invCrop;
-		bool cropIsInverted = false;
-		ImageView workCrop = prepareWorkCrop(crop, invCrop, cropIsInverted);
+		std::vector<LinearCluster> linearClusters;
+		bool addedNonLinear = false;
+		const int reqLinearPasses = 2;
+		const int reqMfBands = std::max<int>(2, baseMinLines);
 
-		auto tryWorkBitmap = [&](BinaryBitmap& bm, const MultiFormatReader& rdr, float scaleFromRoi = 1.0f) -> bool {
-			return acceptResults(rdr.read(bm, 1), roi, roiW, roiH, cropIsInverted, scaleFromRoi);
+		auto recordResults = [&](Barcodes&& rs, PassFamily family, float scaleFromRoi = 1.0f,
+								 int compY0 = -1, int compY1 = -1) -> bool {
+			bool anyNonLinear = false;
+			for (auto& r : rs) {
+				// Guard against Reed-Solomon miscorrection on warped/sheared PDF417 ROI fallbacks when 100% of EC capacity is exhausted (UEC == 0.00)
+				if (r.format() == BarcodeFormat::PDF417) {
+					auto uec = r.extra("UEC");
+					if (!uec.empty() && std::strtof(uec.c_str(), nullptr) <= 0.001f)
+						continue;
+				}
+
+				const bool isLin = IsLinearFormat(r.format());
+				// After 2x upscaling, enforce distinct SOURCE row span and normalize lineCount back to source rows
+				if (isLin && scaleFromRoi > 1.5f) {
+					const auto& p = r.position();
+					const int spanY = std::max(std::abs(p[2].y - p[0].y), std::abs(p[3].y - p[1].y));
+					const int minSrcRows = std::max<int>(2, baseMinLines);
+					if (r.d->lineCount < minSrcRows * 2 || spanY < (minSrcRows - 1) * 2)
+						continue;
+					r.d->lineCount = std::max(1, r.d->lineCount / 2);
+				}
+
+				// Fix composite strip Y coordinates (0..2) back to actual active barcode band [compY0, compY1] in workCrop
+				if (compY0 >= 0 && compY1 > compY0) {
+					auto& p = r.d->position;
+					const bool rev = p[0].x > p[1].x;
+					if (!rev) {
+						p[0].y = compY0;
+						p[1].y = compY0;
+						p[2].y = compY1;
+						p[3].y = compY1;
+					} else {
+						p[0].y = compY1;
+						p[1].y = compY1;
+						p[2].y = compY0;
+						p[3].y = compY0;
+					}
+				}
+
+				float rMinX = 1e9f, rMaxX = -1e9f, rMinY = 1e9f, rMaxY = -1e9f;
+				for (int i = 0; i < 4; ++i) {
+					const float rx = r.position()[i].x / scaleFromRoi;
+					const float ry = r.position()[i].y / scaleFromRoi;
+					rMinX = std::min(rMinX, rx);
+					rMaxX = std::max(rMaxX, rx);
+					rMinY = std::min(rMinY, ry);
+					rMaxY = std::max(rMaxY, ry);
+				}
+
+				r.d->position = MapPositionToFullImage(r.position(), roi, roiW, roiH, scaleFromRoi);
+				r.d->isInverted = inverted;
+
+				if (!isLin) {
+					if (pushAccepted(std::move(r), roi)) {
+						addedNonLinear = true;
+						anyNonLinear = true;
+					}
+					continue;
+				}
+
+				// Record linear vote into its physical location cluster
+				const uint16_t famBit = static_cast<uint16_t>(1u << static_cast<uint8_t>(family));
+				LinearCluster* targetCluster = nullptr;
+				for (auto& cl : linearClusters) {
+					if (BarcodesAtSameLocation(cl.anchor, r.position()) ||
+						sameCropBand(cl.roiMinX, cl.roiMaxX, cl.roiMinY, cl.roiMaxY, rMinX, rMaxX, rMinY, rMaxY)) {
+						targetCluster = &cl;
+						cl.roiMinX = std::min(cl.roiMinX, rMinX);
+						cl.roiMaxX = std::max(cl.roiMaxX, rMaxX);
+						cl.roiMinY = std::min(cl.roiMinY, rMinY);
+						cl.roiMaxY = std::max(cl.roiMaxY, rMaxY);
+						break;
+					}
+				}
+				if (!targetCluster) {
+					linearClusters.push_back({r.position(), rMinX, rMaxX, rMinY, rMaxY, {}});
+					targetCluster = &linearClusters.back();
+				}
+
+				LinearVote* targetVote = nullptr;
+				for (auto& v : targetCluster->votes) {
+					if (v.best.format() == r.format() && v.best.bytes() == r.bytes() && v.best.error() == r.error()) {
+						targetVote = &v;
+						break;
+					}
+				}
+				if (!targetVote) {
+					LinearVote v;
+					v.familyMask = famBit;
+					v.maxLineCount = r.d->lineCount;
+					if (family == PassFamily::MatchedFilter)
+						v.mfBands = r.d->lineCount;
+					v.best = std::move(r);
+					targetCluster->votes.push_back(std::move(v));
+				} else {
+					targetVote->familyMask |= famBit;
+					if (family == PassFamily::MatchedFilter)
+						targetVote->mfBands = std::max(targetVote->mfBands, r.d->lineCount);
+					if (r.d->lineCount > targetVote->maxLineCount ||
+						(compY0 < 0 && scaleFromRoi == 1.0f && r.d->lineCount >= targetVote->maxLineCount)) {
+						targetVote->maxLineCount = std::max(targetVote->maxLineCount, r.d->lineCount);
+						targetVote->best = std::move(r);
+					}
+				}
+			}
+			return anyNonLinear;
 		};
 
-		// Pass 1: Fast HybridBinarizer on tight deskewed ROI (fast reader first on 1D/PDF417, then full)
+		auto allLinearConfirmed = [&]() -> bool {
+			if (linearClusters.empty())
+				return false;
+			for (const auto& cl : linearClusters) {
+				if (cl.votes.size() != 1)
+					return false;
+				const auto& v = cl.votes.front();
+				const int passes = PopCount16(v.familyMask);
+				const bool mfOk = (v.familyMask & (1u << static_cast<uint8_t>(PassFamily::MatchedFilter))) &&
+								  v.mfBands >= reqMfBands;
+				if (passes < reqLinearPasses && !mfOk)
+					return false;
+			}
+			return true;
+		};
+
+		auto tryWorkBitmap = [&](BinaryBitmap& bm, const MultiFormatReader& rdr, PassFamily family,
+								 float scaleFromRoi = 1.0f, int compY0 = -1, int compY1 = -1) -> bool {
+			const int maxInRoi = std::clamp(remaining, 1, 8);
+			return recordResults(rdr.read(bm, maxInRoi), family, scaleFromRoi, compY0, compY1);
+		};
+
+		auto finalizeLinear = [&]() -> bool {
+			bool anyAdded = false;
+			for (auto& cl : linearClusters) {
+				if (cl.votes.empty())
+					continue;
+				if (cl.votes.size() == 1) {
+					auto& v = cl.votes.front();
+					const int passes = PopCount16(v.familyMask);
+					const bool mfOk = (v.familyMask & (1u << static_cast<uint8_t>(PassFamily::MatchedFilter))) &&
+									  v.mfBands >= reqMfBands;
+					if (passes >= reqLinearPasses || mfOk) {
+						v.best.d->passCount = std::max(passes, mfOk ? v.mfBands : 0);
+						v.best.d->lineCount = v.maxLineCount;
+						if (pushAccepted(std::move(v.best), roi))
+							anyAdded = true;
+					}
+				} else {
+					// Conflict at the same location: different texts decoded by different passes.
+					// Return NEITHER unless the top candidate has clearly stronger independent evidence!
+					std::sort(cl.votes.begin(), cl.votes.end(), [](const LinearVote& a, const LinearVote& b) {
+						const int pa = PopCount16(a.familyMask);
+						const int pb = PopCount16(b.familyMask);
+						if (pa != pb)
+							return pa > pb;
+						return a.maxLineCount > b.maxLineCount;
+					});
+					const int p0 = PopCount16(cl.votes[0].familyMask);
+					const int p1 = PopCount16(cl.votes[1].familyMask);
+					if (p0 >= 3 && p0 >= p1 + 2 && cl.votes[0].maxLineCount >= cl.votes[1].maxLineCount) {
+						cl.votes[0].best.d->passCount = p0;
+						cl.votes[0].best.d->lineCount = cl.votes[0].maxLineCount;
+						if (pushAccepted(std::move(cl.votes[0].best), roi))
+							anyAdded = true;
+					}
+				}
+			}
+			return anyAdded;
+		};
+
+		// Pass 1: Fast HybridBinarizer on tight deskewed ROI
 		{
 			HybridBinarizer bm(workCrop);
-			if (roi.isAnisotropic && fastAniso && tryWorkBitmap(bm, *fastAniso))
-				continue;
-			if (tryWorkBitmap(bm, *primaryReader))
-				continue;
-			if (!cropIsInverted && opts.tryInvert() && !roi.isAnisotropic) {
+			if (roi.isAnisotropic && fastAniso)
+				tryWorkBitmap(bm, *fastAniso, PassFamily::GlobalHist);
+			if (linearClusters.empty() && !addedNonLinear)
+				tryWorkBitmap(bm, *primaryReader, PassFamily::GlobalHist);
+			if (addedNonLinear && linearClusters.empty())
+				return true;
+			if (!inverted && opts.tryInvert() && !roi.isAnisotropic && !addedNonLinear) {
 				bm.invert();
-				if (acceptResults(primaryReader->read(bm, 1), roi, roiW, roiH, true))
-					continue;
+				const int maxInRoi = std::clamp(remaining, 1, 8);
+				auto invRs = primaryReader->read(bm, maxInRoi);
+				for (auto& r : invRs) {
+					if (r.format() == BarcodeFormat::PDF417) {
+						auto uec = r.extra("UEC");
+						if (!uec.empty() && std::strtof(uec.c_str(), nullptr) <= 0.001f)
+							continue;
+					}
+					r.d->position = MapPositionToFullImage(r.position(), roi, roiW, roiH, 1.0f);
+					r.d->isInverted = true;
+					if (pushAccepted(std::move(r), roi))
+						addedNonLinear = true;
+				}
+				if (addedNonLinear)
+					return true;
 			}
 		}
 
-		// Pass 1b: Fine projection-gradient angle lock (< 0.3 deg) for failed anisotropic / PDF417 ROIs!
-		if (roi.isAnisotropic) {
+		// Pass 1b: Fine projection-gradient angle lock (< 0.3 deg) only if Pass 1 found nothing yet
+		if (roi.isAnisotropic && linearClusters.empty() && !addedNonLinear) {
 			const float dAngle = EstimateResidualSkewRad(workCrop);
 			if (dAngle != 0.0f) {
 				roi.angleRad += dAngle;
 				crop = WarpROI(lumIv, roi, roiW, roiH, borderLum);
-				workCrop = prepareWorkCrop(crop, invCrop, cropIsInverted);
+				if (inverted) {
+					invBuf = InvertGrayROI(crop);
+					workCrop = invBuf;
+				} else {
+					workCrop = crop;
+				}
+				if (!roi.isStacked)
+					recomputeCropRowG();
 				HybridBinarizer bm(workCrop);
-				if (fastAniso && tryWorkBitmap(bm, *fastAniso))
-					continue;
-				if (tryWorkBitmap(bm, *primaryReader))
-					continue;
+				if (fastAniso)
+					tryWorkBitmap(bm, *fastAniso, PassFamily::GlobalHist);
+				if (linearClusters.empty() && !addedNonLinear)
+					tryWorkBitmap(bm, *primaryReader, PassFamily::GlobalHist);
+				if (addedNonLinear && linearClusters.empty())
+					return true;
 			}
 		}
 
-		// Pass 2: GlobalHistogram + Local adaptive 1D / Sauvola 2D binarizer
+		// Pass 2: GlobalHistogram (only differs from HybridBinarizer on 2D/PDF417 getBlackMatrix!) +
+		// LocalAdaptiveROIBinarizer (genuinely independent 1D sliding-window binarizer -> confirms Pass 1 1D in ~0.2 ms!)
 		{
-			if (roi.isAnisotropic) {
+			if (roi.isAnisotropic && (roi.isStacked || (roiH > 140 && stackedReader))) {
 				GlobalHistogramBinarizer gbm(workCrop);
-				const MultiFormatReader& gRdr = fastAniso ? *fastAniso : *primaryReader;
-				if (tryWorkBitmap(gbm, gRdr))
-					continue;
+				const MultiFormatReader& gRdr = roi.isStacked ? *primaryReader : *stackedReader;
+				tryWorkBitmap(gbm, gRdr, PassFamily::GlobalHist);
+				if (addedNonLinear && linearClusters.empty())
+					return true;
 			}
 			if (!roi.isStacked) {
 				LocalAdaptiveROIBinarizer bm(workCrop, 0.2f, std::clamp(std::min(roiW, roiH) / 6, 8, 18));
 				const MultiFormatReader& rdr2 = (roi.isAnisotropic && fastAniso) ? *fastAniso : *primaryReader;
-				if (tryWorkBitmap(bm, rdr2))
-					continue;
+				tryWorkBitmap(bm, rdr2, PassFamily::LocalAdapt);
+				if ((addedNonLinear && linearClusters.empty()) || allLinearConfirmed()) {
+					finalizeLinear();
+					return true;
+				}
 			}
 		}
 
@@ -2023,42 +2624,62 @@ Barcodes DetectAndReadDeskewedROIs(const ImageView& lumIv, const ReaderOptions& 
 			int fixedCount = 0;
 			if (Image clean = DespeckleROI(workCrop, fixedCount); fixedCount >= 2 && clean.data()) {
 				HybridBinarizer bm(clean);
-				if (tryWorkBitmap(bm, rdr2b))
-					continue;
+				tryWorkBitmap(bm, rdr2b, PassFamily::Despeckle);
+				if ((addedNonLinear && linearClusters.empty()) || allLinearConfirmed()) {
+					finalizeLinear();
+					return true;
+				}
 				if (!roi.isAnisotropic) {
 					bm.close();
-					if (tryWorkBitmap(bm, rdr2b))
-						continue;
+					if (tryWorkBitmap(bm, rdr2b, PassFamily::Despeckle)) {
+						finalizeLinear();
+						return true;
+					}
 				}
 			} else if (!roi.isAnisotropic) {
 				HybridBinarizer bm(workCrop);
 				bm.close();
-				if (tryWorkBitmap(bm, rdr2b))
-					continue;
+				if (tryWorkBitmap(bm, rdr2b, PassFamily::Despeckle)) {
+					finalizeLinear();
+					return true;
+				}
 			}
 		}
 
 		// Pass 3: For anisotropic (1D/PDF417) ROIs, try vertical-wave dewarp & (for 1D) sharpness composite
+		// Note: Dewarp only shifts rows vertically (same horizontal bar widths), so Hybrid & LocalAdapt on dewarped
+		// tag as GlobalHist & LocalAdapt respectively (a genuinely dewarped 1D code passes BOTH binarizers!).
 		if (roi.isAnisotropic && !roi.isStacked) {
 			if (Image dewarped = DewarpVerticalWaveROI(workCrop); dewarped.data()) {
 				HybridBinarizer bm1(dewarped);
-				if (tryWorkBitmap(bm1, *primaryReader))
-					continue;
+				tryWorkBitmap(bm1, *primaryReader, PassFamily::GlobalHist);
+				if ((addedNonLinear && linearClusters.empty()) || allLinearConfirmed()) {
+					finalizeLinear();
+					return true;
+				}
 				if (fastAniso) {
 					LocalAdaptiveROIBinarizer bm2(dewarped);
-					if (tryWorkBitmap(bm2, *fastAniso))
-						continue;
+					tryWorkBitmap(bm2, *fastAniso, PassFamily::LocalAdapt);
+					if ((addedNonLinear && linearClusters.empty()) || allLinearConfirmed()) {
+						finalizeLinear();
+						return true;
+					}
 				}
 			}
 
 			if (fastAniso) {
-				if (Image comp = SharpnessComposite1DROI(workCrop); comp.data()) {
+				int compY0 = 0, compY1 = 0;
+				if (Image comp = SharpnessComposite1DROI(workCrop, compY0, compY1, false); comp.data()) {
 					LocalAdaptiveROIBinarizer bm(comp);
-					if (tryWorkBitmap(bm, *fastAniso))
-						continue;
-					HybridBinarizer bm2(comp);
-					if (tryWorkBitmap(bm2, *fastAniso))
-						continue;
+					tryWorkBitmap(bm, *fastAniso, PassFamily::Composite, 1.0f, compY0, compY1);
+					if (!allLinearConfirmed()) {
+						HybridBinarizer bm2(comp);
+						tryWorkBitmap(bm2, *fastAniso, PassFamily::Composite, 1.0f, compY0, compY1);
+					}
+					if (allLinearConfirmed()) {
+						finalizeLinear();
+						return true;
+					}
 				}
 			}
 		}
@@ -2069,70 +2690,98 @@ Barcodes DetectAndReadDeskewedROIs(const ImageView& lumIv, const ReaderOptions& 
 			const MultiFormatReader& rdr4 =
 				(roi.isAnisotropic && fastAniso) ? *fastAniso : ((!roi.isAnisotropic && isoFastReader) ? *isoFastReader : *primaryReader);
 			HybridBinarizer bm1(sharp);
-			if (tryWorkBitmap(bm1, rdr4))
-				continue;
+			tryWorkBitmap(bm1, rdr4, PassFamily::Unsharp);
+			if ((addedNonLinear && linearClusters.empty()) || allLinearConfirmed()) {
+				finalizeLinear();
+				return true;
+			}
 			if (!roi.isAnisotropic && roiW * roiH <= 90000) {
 				LocalAdaptiveROIBinarizer bm2(sharp, 0.15f, std::clamp(std::min(roiW, roiH) / 6, 8, 18));
-				if (tryWorkBitmap(bm2, rdr4))
-					continue;
+				if (tryWorkBitmap(bm2, rdr4, PassFamily::Unsharp)) {
+					finalizeLinear();
+					return true;
+				}
 			}
 
 			if (roi.isAnisotropic && fastAniso) {
-				if (Image comp = SharpnessComposite1DROI(workCrop, true); comp.data()) {
+				int compY0 = 0, compY1 = 0;
+				if (Image comp = SharpnessComposite1DROI(workCrop, compY0, compY1, true); comp.data()) {
 					HybridBinarizer bm3(comp);
-					if (tryWorkBitmap(bm3, *fastAniso))
-						continue;
-					LocalAdaptiveROIBinarizer bm4(comp);
-					if (tryWorkBitmap(bm4, *fastAniso))
-						continue;
+					tryWorkBitmap(bm3, *fastAniso, PassFamily::Composite, 1.0f, compY0, compY1);
+					if (!allLinearConfirmed()) {
+						LocalAdaptiveROIBinarizer bm4(comp);
+						tryWorkBitmap(bm4, *fastAniso, PassFamily::Composite, 1.0f, compY0, compY1);
+					}
+					if (allLinearConfirmed()) {
+						finalizeLinear();
+						return true;
+					}
 				}
 			}
 		}
 
-		// Pass 5a: 2x upscale for small/low-DPI ROIs (150-200 dpi KV PDF417, thin 1D, small DataMatrix!)
+		// Pass 5a: 2x upscale for small/low-DPI ROIs (counting distinct SOURCE rows via up2xMinLines!)
 		if ((roi.isAnisotropic && roiH <= 260 && roiW <= 680 && roiW * roiH <= 150000) ||
 			(!roi.isAnisotropic && std::max(roiW, roiH) <= 240)) {
 			Image up = Upscale2xROI(workCrop);
 			HybridBinarizer bm(up);
-			const MultiFormatReader& upRdr = (!roi.isAnisotropic && isoFastReader) ? *isoFastReader : *primaryReader;
-			if (tryWorkBitmap(bm, upRdr, 2.0f))
-				continue;
-			if (roi.isAnisotropic && fastAniso) {
+			const MultiFormatReader* upRdr = roi.isStacked
+												 ? stackedReader.get()
+												 : (roi.isAnisotropic ? upAnisoReader.get()
+																	  : (isoFastReader ? isoFastReader.get() : isoReader.get()));
+			if (upRdr) {
+				tryWorkBitmap(bm, *upRdr, PassFamily::Upscale2x, 2.0f);
+				if ((addedNonLinear && linearClusters.empty()) || allLinearConfirmed()) {
+					finalizeLinear();
+					return true;
+				}
+			}
+			if (roi.isAnisotropic && upFastAniso && upAnisoReader) {
 				if (roiH <= 160) {
 					GlobalHistogramBinarizer gbm(up);
-					if (tryWorkBitmap(gbm, *primaryReader, 2.0f))
-						continue;
+					tryWorkBitmap(gbm, *upAnisoReader, PassFamily::Upscale2x, 2.0f);
+					if ((addedNonLinear && linearClusters.empty()) || allLinearConfirmed()) {
+						finalizeLinear();
+						return true;
+					}
 				}
 				LocalAdaptiveROIBinarizer bm2(up);
-				if (tryWorkBitmap(bm2, *fastAniso, 2.0f))
-					continue;
+				tryWorkBitmap(bm2, *upFastAniso, PassFamily::Upscale2x, 2.0f);
+				if (allLinearConfirmed()) {
+					finalizeLinear();
+					return true;
+				}
 			}
 		}
 
 #ifdef ZXING_ENABLE_1D
 		// Pass 5b0: Zero-threshold multi-band PSF matched-filter Code 128 fallback BEFORE 2x downscale!
-		// Prevents 2x downscale from blurring narrow bars on upscaled/low-DPI Code 128s.
 		if (roi.isAnisotropic && !roi.isStacked && opts.hasAnyFormat(BarcodeFormat::Code128)) {
-			if (auto mf = DecodeCode128MatchedFilterROI(workCrop, std::max<int>(2, opts.minLineCount())); !mf.empty()) {
-				if (acceptResults(std::move(mf), roi, roiW, roiH, cropIsInverted))
-					continue;
+			if (auto mf = DecodeCode128MatchedFilterROI(workCrop, reqMfBands); !mf.empty()) {
+				recordResults(std::move(mf), PassFamily::MatchedFilter);
+				if (allLinearConfirmed()) {
+					finalizeLinear();
+					return true;
+				}
 			}
 		}
 #endif
 
-		// Pass 5b: 2x downscale for huge 300/400 DPI ROIs (reduces residual skew drift in PDF417 and noise in 2D/Code39)
+		// Pass 5b: 2x downscale for huge 300/400 DPI ROIs
 		if (std::max(roiW, roiH) > 600) {
 			if (Image down = Downscale2xROI(workCrop); down.data()) {
 				HybridBinarizer bm(down);
-				if (tryWorkBitmap(bm, *primaryReader, 0.5f))
-					continue;
+				tryWorkBitmap(bm, *primaryReader, PassFamily::Downscale2x, 0.5f);
+				if ((addedNonLinear && linearClusters.empty()) || allLinearConfirmed()) {
+					finalizeLinear();
+					return true;
+				}
 			}
 		}
 
 		// Pass 5b2: Tightly-gated sheared KV PDF417 fallback (+/- 4 deg horizontal-row alignment when shear tilts bars vs rows).
 		// Requires non-zero unused Reed-Solomon capacity (UEC >= 0.20) to prevent RS miscorrection on heavily degraded symbols!
 		if (roi.isAnisotropic && !roi.isStacked && stackedReader && roi.coherence >= 0.45f && roiW >= 460 && roiH >= 170) {
-			bool solved = false;
 			constexpr float kShearDelta = 4.0f * float(std::numbers::pi) / 180.0f;
 			for (float delta : {-kShearDelta, kShearDelta}) {
 				ROICandidate sRoi = roi;
@@ -2142,24 +2791,95 @@ Barcodes DetectAndReadDeskewedROIs(const ImageView& lumIv, const ReaderOptions& 
 				uint8_t sbl = 240;
 				Image sCrop = WarpROI(lumIv, sRoi, sw, sh, sbl);
 				Image sInv;
-				bool sIsInv = false;
-				ImageView sWork = prepareWorkCrop(sCrop, sInv, sIsInv);
+				ImageView sWork = sCrop;
+				if (inverted) {
+					sInv = InvertGrayROI(sCrop);
+					sWork = sInv;
+				}
 				HybridBinarizer sbm(sWork);
-				auto rs = stackedReader->read(sbm, 1);
-				// Require >= 20% unused error correction capacity (rejects UEC=0.00 RS misdecodes on extreme shear!)
+				auto rs = stackedReader->read(sbm, std::clamp(remaining, 1, 4));
 				std::erase_if(rs, [](const Barcode& b) {
 					auto ex = b.extra("UEC");
 					return ex.empty() || std::strtof(ex.c_str(), nullptr) < 0.20f;
 				});
-				if (!rs.empty() && acceptResults(std::move(rs), sRoi, sw, sh, sIsInv)) {
-					solved = true;
-					break;
+				bool gotPdf = false;
+				for (auto& r : rs) {
+					r.d->position = MapPositionToFullImage(r.position(), sRoi, sw, sh, 1.0f);
+					r.d->isInverted = inverted;
+					if (pushAccepted(std::move(r), sRoi)) {
+						addedNonLinear = true;
+						gotPdf = true;
+					}
 				}
+				if (gotPdf)
+					break;
 			}
-			if (solved)
-				continue;
 		}
+
+		const bool addedLinear = finalizeLinear();
+		return addedNonLinear || addedLinear;
+	};
+
+	auto processSingleRoi = [&](ROICandidate roi, bool allowBandSplit) {
+		if (remaining <= 0)
+			return;
+		if (AlreadyCoveredByExisting(roi, existing) || AlreadyCoveredByExisting(roi, found))
+			return;
+
+		const MultiFormatReader* primaryReader =
+			roi.isStacked ? stackedReader.get() : (roi.isAnisotropic ? anisoReader.get() : isoReader.get());
+		if (!primaryReader)
+			return;
+
+		int roiW = 0, roiH = 0;
+		uint8_t borderLum = 240;
+		Image crop = WarpROI(lumIv, roi, roiW, roiH, borderLum);
+
+		// Reject text paragraphs & non-barcode clutter before running readers
+		if (roi.isAnisotropic && !PassesAnisotropicBarcodeCheck(crop, roi.isStacked))
+			return;
+
+		// If this anisotropic ROI contains 2+ stacked horizontal bands separated by a white gap,
+		// split and decode each stacked label independently so none are dropped!
+		if (allowBandSplit && roi.isAnisotropic && !roi.isStacked) {
+			if (auto subRois = SplitStackedBands(crop, roi); subRois.size() >= 2) {
+				const size_t beforeCount = found.size();
+				for (const auto& sub : subRois) {
+					if (remaining <= 0)
+						break;
+					int sw = 0, sh = 0;
+					uint8_t sbl = 240;
+					Image sc = WarpROI(lumIv, sub, sw, sh, sbl);
+					if (!PassesAnisotropicBarcodeCheck(sc, false))
+						continue;
+					if (!decodeOnePolarity(sub, sc, sw, sh, sbl, false, primaryReader) && opts.tryInvert() &&
+						IsLikelyInvertedSticker(sc, sbl))
+						decodeOnePolarity(sub, sc, sw, sh, sbl, true, primaryReader);
+				}
+				// If stacked sub-bands decoded >= 2 symbols (or ROI wasn't tall enough to be a single PDF417), we're done!
+				if (found.size() >= beforeCount + 2 || roiH < 110 || !stackedReader)
+					return;
+				// Otherwise still give stackedReader a quick shot on the unsplit crop (e.g. a PDF417 split by a horizontal scratch)
+				decodeOnePolarity(roi, crop, roiW, roiH, borderLum, false, stackedReader.get());
+				return;
+			}
+		}
+
+		// ALWAYS try normal polarity first; only try inverted fallback if normal polarity found nothing!
+		if (!decodeOnePolarity(roi, crop, roiW, roiH, borderLum, false, primaryReader) && opts.tryInvert() &&
+			IsLikelyInvertedSticker(crop, borderLum)) {
+			decodeOnePolarity(roi, crop, roiW, roiH, borderLum, true, primaryReader);
+		}
+	};
+
+	for (const auto& origRoi : rois) {
+		if (remaining <= 0)
+			break;
+		processSingleRoi(origRoi, true);
 	}
+
+	if (found.size() > 1)
+		ResolveLocationConflicts(found);
 
 	return found;
 }

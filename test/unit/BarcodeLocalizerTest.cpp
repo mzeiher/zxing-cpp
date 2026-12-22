@@ -3,6 +3,8 @@
  */
 // SPDX-License-Identifier: Apache-2.0
 
+#include "BarcodeData.h"
+#include "BarcodeLocalizer.h"
 #include "BarcodeLocalizerTestData.h"
 #include "BitMatrix.h"
 #include "MultiFormatWriter.h"
@@ -142,14 +144,14 @@ TEST(BarcodeLocalizerTest, RealEdgeCase_PS26_7440_JPEG200_And3xUpscaleSafety)
 		EXPECT_EQ(res[0].text(), "PS26-7440");
 	}
 
-	// 2. 3x bicubic upscale with minLineCount=2 must NEVER return wrong text (e.g. "S26-74%0")
+	// 2. 3x bicubic upscale with minLineCount=2 must decode exact "PS26-7440" (must not return empty OR wrong text like "S26-74%0")
 	{
 		auto up3 = UpscaleBicubic(img.data(), w, h, 3);
 		ImageView iv(up3.data(), w * 3, h * 3, ImageFormat::Lum);
 		auto res = ReadBarcodes(iv, DefaultDocOptions());
-		for (const auto& r : res) {
-			EXPECT_EQ(r.text(), "PS26-7440");
-		}
+		ASSERT_EQ(res.size(), 1u);
+		EXPECT_EQ(res[0].format(), BarcodeFormat::Code128);
+		EXPECT_EQ(res[0].text(), "PS26-7440");
 	}
 }
 
@@ -246,5 +248,318 @@ TEST(BarcodeLocalizerTest, ObstructedQR_TwoFinderPatterns)
 		ASSERT_EQ(res.size(), 1u) << "Failed with covered FP " << c.name;
 		EXPECT_EQ(res[0].format(), BarcodeFormat::QRCode);
 		EXPECT_EQ(res[0].text(), payload);
+	}
+}
+
+TEST(BarcodeLocalizerTest, MatchedFilter_RejectsWhenOnlyOneBandValid)
+{
+	// PS26_7477 only decodes via DecodeCode128MatchedFilterROI; its barcode bars occupy y=[22..54], x=[31..230].
+	// Overwrite the bottom half of the barcode bars (y=[38..54]) with a cyclically shifted copy of the top
+	// half's own bars (preserving exact rowG ~120 so [y0, y1] spans both halves, while destroying the Code 128
+	// in the bottom band so only band 0 decodes "PS26-7477").
+	// Fails immediately if one band suffices (reqMatches lowered to 1).
+	auto img = TestData::DecodeRLE(TestData::RealCode128_PS26_7477_RLE, sizeof(TestData::RealCode128_PS26_7477_RLE),
+								   TestData::RealCode128_PS26_7477_W * TestData::RealCode128_PS26_7477_H);
+	const int w = TestData::RealCode128_PS26_7477_W;
+	const int h = TestData::RealCode128_PS26_7477_H;
+	const auto orig = img;
+
+	for (int y = 38; y <= 55; ++y) {
+		const int srcY = 23 + (y - 38) % 14;
+		for (int x = 31; x <= 230; ++x) {
+			const int srcX = 31 + ((x - 31 + 67) % 200);
+			img[static_cast<size_t>(y) * w + x] = orig[static_cast<size_t>(srcY) * w + srcX];
+		}
+	}
+
+	ImageView iv(img.data(), w, h, ImageFormat::Lum);
+	auto res = ReadBarcodes(iv, DefaultDocOptions());
+	EXPECT_TRUE(res.empty()) << "Single valid matched-filter band must NOT suffice when minLineCount=2";
+}
+
+TEST(BarcodeLocalizerTest, CompositeAndUpscale_RejectSingleValidRow_NoBandCloning)
+{
+	// Construct a barcode strip where ONLY ONE SINGLE ROW contains a crisp Code 128 and all other rows
+	// contain lower-contrast invalid vertical bars (so ROI localization + anisotropic check pass and
+	// SharpnessComposite1DROI + Upscale2xROI both run on it).
+	// Fails if SharpnessComposite1DROI clones a single sharp row across bands OR if Upscale2xROI fails
+	// to count distinct source rows!
+	MultiFormatWriter writer(BarcodeFormat::Code128);
+	writer.setMargin(0);
+	auto bm = writer.encode(L"CLONE-1ROW", 0, 1);
+
+	const int modPx = 2;
+	const int barW = bm.width() * modPx;
+	const int quietX = 40;
+	const int quietY = 30;
+	const int barH = 44;
+	const int w = barW + 2 * quietX;
+	const int h = barH + 2 * quietY;
+	std::vector<uint8_t> img(static_cast<size_t>(w) * h, 245);
+
+	// Fill all bar rows with lower-contrast invalid alternating stripes (not a valid barcode)
+	for (int y = quietY; y < quietY + barH; ++y) {
+		for (int x = 0; x < barW; ++x)
+			img[static_cast<size_t>(y) * w + (quietX + x)] = ((x / 3) % 2 == 0) ? 95 : 220;
+	}
+
+	// Place ONE single crisp Code 128 row right in the middle
+	const int validY = quietY + barH / 2;
+	for (int mx = 0; mx < bm.width(); ++mx) {
+		uint8_t col = bm.get(mx, 0) ? 0 : 255;
+		for (int dx = 0; dx < modPx; ++dx)
+			img[static_cast<size_t>(validY) * w + (quietX + mx * modPx + dx)] = col;
+	}
+
+	ImageView iv(img.data(), w, h, ImageFormat::Lum);
+	auto res = ReadBarcodes(iv, DefaultDocOptions());
+	EXPECT_TRUE(res.empty()) << "A single valid source row must never pass minLineCount=2 via band cloning or 2x upscaling";
+}
+
+TEST(BarcodeLocalizerTest, MatchedFilter_RejectsMissingQuietZone)
+{
+	// Shade PS26_7477's left and right quiet zones (outside x=[31..230], y=[22..54]) to flat gray 188:
+	// above the bar-edge threshold (~184) with zero gradient so xL0/xR0 still lock onto the exact
+	// start/stop bars, yet below the quiet-zone brightness floor (~199).
+	// Fails immediately if the quiet-zone check in DecodeCode128BandOneDir is removed!
+	auto img = TestData::DecodeRLE(TestData::RealCode128_PS26_7477_RLE, sizeof(TestData::RealCode128_PS26_7477_RLE),
+								   TestData::RealCode128_PS26_7477_W * TestData::RealCode128_PS26_7477_H);
+	const int w = TestData::RealCode128_PS26_7477_W;
+	const int h = TestData::RealCode128_PS26_7477_H;
+
+	for (int y = 20; y <= 56; ++y) {
+		for (int x = 0; x <= 29; ++x)
+			img[static_cast<size_t>(y) * w + x] = 196;
+		for (int x = 232; x < w; ++x)
+			img[static_cast<size_t>(y) * w + x] = 196;
+	}
+
+	ImageView iv(img.data(), w, h, ImageFormat::Lum);
+	auto res = ReadBarcodes(iv, DefaultDocOptions());
+	EXPECT_TRUE(res.empty()) << "Matched filter must reject Code 128 when quiet zones are obstructed";
+}
+
+TEST(BarcodeLocalizerTest, PDF417_UECGuard_RejectsExhaustedReedSolomon)
+{
+	// Construct a PDF417 (ECC level 1: 4 EC codewords, max 2 errors):
+	// - With 1 corrupted codeword (UEC = 0.50), tilted 15 deg must decode cleanly via ROI localizer.
+	// - With 2 corrupted codewords (UEC = 0.00, 100% RS capacity exhausted), horizontal decode proves
+	//   UEC == "0.00", while tilted 15 deg ROI fallback must REJECT it!
+	// Fails immediately if the PDF417 UEC guard (<= 0.001f) is removed!
+	const std::string payload = "PDF417-UEC-GUARD-TEST-PAYLOAD-1234567890";
+	MultiFormatWriter writer(BarcodeFormat::PDF417);
+	writer.setMargin(0).setEccLevel(1);
+	auto bm = writer.encode(std::wstring(payload.begin(), payload.end()), 0, 0);
+
+	constexpr int rowH = 4;
+	const int nRows = bm.height() / rowH;
+	int pw = 0, ph = 0;
+	auto base = RenderBitMatrixGray(bm, 3, 3, 24, 24, pw, ph);
+
+	auto makeCorrupted = [&](int nErr) {
+		auto cur = base;
+		for (int e = 0; e < nErr; ++e) {
+			int rRow = 1 + e;
+			int srcRow = (rRow + 3) % nRows;
+			for (int y = 0; y < rowH * 3; ++y)
+				for (int x = 0; x < 17 * 3; ++x)
+					cur[static_cast<size_t>(24 + rRow * rowH * 3 + y) * pw + (24 + 34 * 3 + x)] =
+						base[static_cast<size_t>(24 + srcRow * rowH * 3 + y) * pw + (24 + 51 * 3 + x)];
+		}
+		return cur;
+	};
+
+	auto err1 = makeCorrupted(1);
+	auto err2 = makeCorrupted(2);
+
+	// 1. Sanity check: err2 really produces UEC == "0.00" when decoded directly at 0 deg (without ROI guard)
+	{
+		ReaderOptions flatOpts = DefaultDocOptions();
+		flatOpts.setTryRotate(false).setTryDownscale(false).setFormats(BarcodeFormat::PDF417);
+		auto r = ReadBarcodes({err2.data(), pw, ph, ImageFormat::Lum}, flatOpts);
+		ASSERT_EQ(r.size(), 1u);
+		EXPECT_EQ(r[0].extra("UEC"), "0.00");
+	}
+
+	const int diag = static_cast<int>(std::ceil(std::hypot(pw, ph))) + 80;
+	ReaderOptions pdfOpts = DefaultDocOptions();
+	pdfOpts.setFormats(BarcodeFormat::PDF417);
+
+	// 2. Tilted 15 deg with 1 error (UEC=0.50) must still decode via ROI localizer
+	{
+		auto rot1 = RotateIntoCanvas(err1.data(), pw, ph, 15.0, diag, diag);
+		auto r = ReadBarcodes({rot1.data(), diag, diag, ImageFormat::Lum}, pdfOpts);
+		ASSERT_EQ(r.size(), 1u);
+		EXPECT_EQ(r[0].text(), payload);
+	}
+
+	// 3. Tilted 15 deg with 2 errors (UEC=0.00) must be REJECTED by the ROI UEC guard
+	{
+		auto rot2 = RotateIntoCanvas(err2.data(), pw, ph, 15.0, diag, diag);
+		auto r = ReadBarcodes({rot2.data(), diag, diag, ImageFormat::Lum}, pdfOpts);
+		EXPECT_TRUE(r.empty()) << "PDF417 ROI fallback with UEC=0.00 must be rejected";
+	}
+}
+
+TEST(BarcodeLocalizerTest, ConflictResolution_SameLocationDifferentTextReturnsNeither)
+{
+	auto make1D = [](const std::string& text, Position pos, int lineCount, int passCount) {
+		BarcodeData bd = LinearBarcode(BarcodeFormat::Code128, text, pos[0].y, pos[0].x, pos[1].x, {});
+		bd.position = pos;
+		bd.lineCount = lineCount;
+		bd.passCount = passCount;
+		return Barcode(std::move(bd));
+	};
+
+	const Position pSame{PointI{100, 100}, PointI{300, 100}, PointI{300, 130}, PointI{100, 130}};
+	const Position pOverlap{PointI{104, 106}, PointI{296, 106}, PointI{296, 126}, PointI{104, 126}};
+
+	// 1. Conflicting texts with similar evidence -> return NEITHER
+	{
+		Barcodes list;
+		list.push_back(make1D("PS26-0828", pSame, 2, 2));
+		list.push_back(make1D("P&P6-0828", pOverlap, 2, 2));
+		ResolveLocationConflicts(list);
+		EXPECT_TRUE(list.empty());
+	}
+
+	// 2. Clearly stronger evidence wins (e.g., 4 independent passes / 12 lines vs 1 pass / 2 lines)
+	{
+		Barcodes list;
+		list.push_back(make1D("PS26-0828", pSame, 12, 4));
+		list.push_back(make1D("P&P6-0828", pOverlap, 2, 1));
+		ResolveLocationConflicts(list);
+		ASSERT_EQ(list.size(), 1u);
+		EXPECT_EQ(list[0].text(), "PS26-0828");
+	}
+
+	// 3. Stacked tilted labels (gap 10 px at 30 deg, overlapping AABBs!) are NOT at the same location -> keep BOTH
+	{
+		const double rad = 30.0 * std::numbers::pi / 180.0;
+		const double ca = std::cos(rad), sa = std::sin(rad);
+		auto rotRect = [&](double cx, double cy, double hw, double hh) -> Position {
+			auto pt = [&](double u, double v) -> PointI {
+				return {static_cast<int>(std::lround(cx + u * ca - v * sa)),
+						static_cast<int>(std::lround(cy + u * sa + v * ca))};
+			};
+			return {pt(-hw, -hh), pt(hw, -hh), pt(hw, hh), pt(-hw, hh)};
+		};
+		// Label height = 30 (hh = 15), gap = 10 -> center-to-center perpendicular distance = 40
+		Position top = rotRect(250, 200, 110, 15);
+		Position bot = rotRect(250 - 40 * sa, 200 + 40 * ca, 110, 15);
+		EXPECT_FALSE(BarcodesAtSameLocation(top, bot));
+
+		Barcodes list;
+		list.push_back(make1D("PS26-1111", top, 6, 2));
+		list.push_back(make1D("PS26-2222", bot, 6, 2));
+		ResolveLocationConflicts(list);
+		ASSERT_EQ(list.size(), 2u);
+	}
+}
+
+TEST(BarcodeLocalizerTest, CompositePosition_MapsToBarcodeBandNotRoiTopEdge)
+{
+	// Create a partially blurred tilted Code 128 where alternating sub-strips within EACH vertical
+	// third are blurred on left vs right (so individual rows fail, while SharpnessComposite1DROI
+	// reconstructs all 3 disjoint bands) centered at cy = 180 in a tall canvas; verify its mapped
+	// position stays centered near cy = 180, NOT erroneously mapped to the ROI's top edge!
+	MultiFormatWriter writer(BarcodeFormat::Code128);
+	writer.setMargin(0);
+	auto bm = writer.encode(L"POS-CHECK-99", 0, 1);
+
+	int bw = 0, bh = 0;
+	auto bar = RenderBitMatrixGray(bm, 2, 60, 30, 30, bw, bh);
+	auto blurBox = [&](int x0, int x1, int y0, int y1) {
+		auto src = bar;
+		for (int y = y0; y < y1; ++y)
+			for (int x = x0; x < x1; ++x) {
+				int s = 0, c = 0;
+				for (int dx = -3; dx <= 3; ++dx) {
+					int px = std::clamp(x + dx, 0, bw - 1);
+					s += src[static_cast<size_t>(y) * bw + px];
+					++c;
+				}
+				bar[static_cast<size_t>(y) * bw + x] = static_cast<uint8_t>(s / c);
+			}
+	};
+	// Within each 20-px vertical third, blur right half of top 10 px and left half of bottom 10 px
+	for (int b = 0; b < 3; ++b) {
+		int y0 = 30 + b * 20;
+		blurBox(bw / 2, bw - 10, y0, y0 + 10);
+		blurBox(10, bw / 2, y0 + 10, y0 + 20);
+	}
+
+	const int cw = bw + 140, ch = 360;
+	auto canvas = RotateIntoCanvas(bar.data(), bw, bh, 12.0, cw, ch);
+	ImageView iv(canvas.data(), cw, ch, ImageFormat::Lum);
+	auto res = ReadBarcodes(iv, DefaultDocOptions());
+	ASSERT_EQ(res.size(), 1u);
+	EXPECT_EQ(res[0].text(), "POS-CHECK-99");
+	const auto center = Center(res[0].position());
+	EXPECT_NEAR(center.y, ch / 2, 22) << "Decoded position must map to barcode center, not ROI top edge";
+}
+
+TEST(BarcodeLocalizerTest, StackedTiltedLabels_ReturnsBothIDs)
+{
+	MultiFormatWriter writer(BarcodeFormat::Code128);
+	writer.setMargin(0);
+	auto bm1 = writer.encode(L"PS26-1111", 0, 1);
+	auto bm2 = writer.encode(L"PS26-2222", 0, 1);
+
+	struct Case { int gap; double angle; };
+	for (const auto& tc : {Case{10, 25.0}, Case{22, -32.0}}) {
+		const int modPx = 2;
+		const int barH = 34;
+		const int bw = std::max(bm1.width(), bm2.width()) * modPx + 60;
+		const int bh = barH * 2 + tc.gap + 60;
+		std::vector<uint8_t> flat(static_cast<size_t>(bw) * bh, 245);
+		auto draw = [&](const BitMatrix& bm, int y0) {
+			int x0 = (bw - bm.width() * modPx) / 2;
+			for (int y = y0; y < y0 + barH; ++y)
+				for (int x = 0; x < bm.width(); ++x)
+					if (bm.get(x, 0))
+						for (int dx = 0; dx < modPx; ++dx)
+							flat[static_cast<size_t>(y) * bw + (x0 + x * modPx + dx)] = 15;
+		};
+		draw(bm1, 30);
+		draw(bm2, 30 + barH + tc.gap);
+
+		const int diag = static_cast<int>(std::ceil(std::hypot(bw, bh))) + 60;
+		auto canvas = RotateIntoCanvas(flat.data(), bw, bh, tc.angle, diag, diag);
+		auto res = ReadBarcodes({canvas.data(), diag, diag, ImageFormat::Lum}, DefaultDocOptions());
+		ASSERT_EQ(res.size(), 2u) << "Stacked labels failed at gap=" << tc.gap << " angle=" << tc.angle;
+		bool got1 = false, got2 = false;
+		for (const auto& r : res) {
+			if (r.text() == "PS26-1111") got1 = true;
+			if (r.text() == "PS26-2222") got2 = true;
+		}
+		EXPECT_TRUE(got1 && got2) << "Missing one stacked ID at gap=" << tc.gap << " angle=" << tc.angle;
+	}
+}
+
+TEST(BarcodeLocalizerTest, Tilted45Deg1D_WithAdjacentBlackFormLine)
+{
+	// Regression for 45 deg 1D codes where a black form line near the outer ROI edge previously
+	// fooled WarpROI's 2-pixel border luminance check into inverting a black-on-white barcode!
+	for (auto fmt : {BarcodeFormat::Code39, BarcodeFormat::Code128}) {
+		MultiFormatWriter writer(fmt);
+		writer.setMargin(0);
+		auto bm = writer.encode(L"A46059-26", 0, 1);
+		int bw = 0, bh = 0;
+		auto bar = RenderBitMatrixGray(bm, 3, 56, 36, 32, bw, bh);
+		const int diag = static_cast<int>(std::ceil(std::hypot(bw, bh))) + 140;
+		auto canvas = RotateIntoCanvas(bar.data(), bw, bh, 45.0, diag, diag);
+		// Draw thick horizontal & vertical black form lines near outer corners of the 45-deg ROI
+		for (int x = 0; x < diag; ++x)
+			for (int dy = 0; dy < 5; ++dy)
+				canvas[static_cast<size_t>(40 + dy) * diag + x] = 0;
+		for (int y = 0; y < diag; ++y)
+			for (int dx = 0; dx < 5; ++dx)
+				canvas[static_cast<size_t>(y) * diag + (diag - 45 + dx)] = 0;
+
+		auto res = ReadBarcodes({canvas.data(), diag, diag, ImageFormat::Lum}, DefaultDocOptions());
+		ASSERT_EQ(res.size(), 1u) << "Failed 45 deg test for format " << ToString(fmt);
+		EXPECT_EQ(res[0].format(), fmt);
+		EXPECT_EQ(res[0].text(), "A46059-26");
 	}
 }
